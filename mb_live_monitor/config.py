@@ -1,0 +1,284 @@
+"""Glacier configuration (``glacier.yml``).
+
+One YAML file per glacier describes everything the monitor needs: location,
+elevation bands, the forcing sources with their download schedules, the
+(model, forcing) combinations to run, retention and output settings.
+Validation is done with pydantic so mistakes are reported with the field
+name and the reason.
+
+``${VAR}`` and ``${VAR:-default}`` in string values are expanded from the
+environment, which keeps machine-specific values (output folders, health
+check URLs) out of the file and out of the repository.
+
+Example::
+
+    id: RGI60-11.00897
+    name: Hintereisferner
+    lat: 46.80
+    lon: 10.76
+    forcing:
+      icon_ogd: {schedule: ["03:00", "09:00", "15:00", "21:00"], forecast_at: "03:00"}
+    runs:
+      - {model: oggm, forcing: icon_ogd}
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from .exceptions import ConfigError
+
+_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def expand_env(value: Any) -> Any:
+    """Recursively expand ``${VAR}`` / ``${VAR:-default}`` in strings.
+
+    Raises :class:`ConfigError` for a variable that is unset and has no
+    default.
+    """
+    if isinstance(value, str):
+
+        def _sub(match: re.Match[str]) -> str:
+            name, default = match.group(1), match.group(2)
+            if name in os.environ:
+                return os.environ[name]
+            if default is not None:
+                return default
+            raise ConfigError(
+                f"Environment variable {name!r} is referenced in the "
+                "configuration but not set (use ${" + name + ":-default} "
+                "to provide a default)."
+            )
+
+        return _ENV_RE.sub(_sub, value)
+    if isinstance(value, dict):
+        return {k: expand_env(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand_env(v) for v in value]
+    return value
+
+
+def _validate_time(value: str) -> str:
+    if not _TIME_RE.match(value):
+        raise ValueError(f"{value!r} is not a time of day in HH:MM (UTC)")
+    return value
+
+
+class _Strict(BaseModel):
+    """Base model: unknown keys are errors (typos must not pass silently)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ForcingConfig(_Strict):
+    """Settings of one forcing source for one glacier."""
+
+    #: UTC times (``HH:MM``) at which the source is updated
+    schedule: list[str] = Field(default_factory=list)
+    #: UTC time at which the multi-day forecast is fetched (live sources)
+    forecast_at: str | None = None
+    #: ``live`` sources feed the daily run, ``backfill`` sources fill gaps
+    role: Literal["live", "backfill"] = "live"
+    #: for backfill sources: run the backfill every N days (None = on demand)
+    backfill_interval_days: int | None = Field(default=None, ge=1)
+    #: source specific options, validated by the source itself
+    options: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("schedule")
+    @classmethod
+    def _check_schedule(cls, value: list[str]) -> list[str]:
+        times = [_validate_time(v) for v in value]
+        if len(set(times)) != len(times):
+            raise ValueError("schedule contains duplicate times")
+        return sorted(times)
+
+    @field_validator("forecast_at")
+    @classmethod
+    def _check_forecast_at(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_time(value)
+
+
+class RunConfig(_Strict):
+    """One (model, forcing) combination."""
+
+    model: str = Field(min_length=1)
+    forcing: str = Field(min_length=1)
+    #: model specific options, validated by the model itself
+    options: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("model", "forcing")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        return _check_component_name(value)
+
+    @property
+    def key(self) -> str:
+        """Directory-safe identifier, e.g. ``oggm__icon_ogd``."""
+        return run_key(self.model, self.forcing)
+
+
+#: separator between model and forcing name in a run key. Two underscores
+#: because names themselves use single ones (``icon_ogd``), so the key can be
+#: split back unambiguously; names must therefore not contain ``__``.
+RUN_KEY_SEPARATOR = "__"
+
+
+def _check_component_name(value: str) -> str:
+    if not _ID_RE.match(value):
+        raise ValueError(f"name {value!r} is not directory-safe")
+    if RUN_KEY_SEPARATOR in value:
+        raise ValueError(
+            f"name {value!r} must not contain {RUN_KEY_SEPARATOR!r} "
+            "(reserved as separator in run keys)"
+        )
+    return value
+
+
+def run_key(model: str, forcing: str) -> str:
+    """Return the identifier of a (model, forcing) run, e.g. ``oggm__icon_ogd``."""
+    return f"{model}{RUN_KEY_SEPARATOR}{forcing}"
+
+
+def split_run_key(key: str) -> tuple[str, str]:
+    """Inverse of :func:`run_key`."""
+    model, sep, forcing = key.partition(RUN_KEY_SEPARATOR)
+    if not sep or not model or not forcing:
+        raise ValueError(f"{key!r} is not a run key of the form <model>__<forcing>")
+    return model, forcing
+
+
+class ElevationBandsConfig(_Strict):
+    """How the static elevation bands are obtained."""
+
+    #: ``oggm_cluster``: outline and DEM from the OGGM data server, own
+    #: band computation; ``oggm``: bands from an OGGM glacier directory
+    #: (needs the ``oggm`` extra); ``file``: user supplied bands file
+    source: Literal["oggm_cluster", "oggm", "file"] = "oggm_cluster"
+    band_height: float = Field(default=30.0, gt=0)
+    path: Path | None = None
+
+    @model_validator(mode="after")
+    def _check_path(self) -> ElevationBandsConfig:
+        if self.source == "file" and self.path is None:
+            raise ValueError("elevation_bands.path is required for source 'file'")
+        return self
+
+
+class RetentionConfig(_Strict):
+    """How many dated copies to keep."""
+
+    states: int = Field(default=5, ge=1)
+    forecasts: int = Field(default=5, ge=0)
+
+
+class GlacierConfig(_Strict):
+    """Complete configuration of one glacier."""
+
+    id: str
+    name: str = Field(min_length=1)
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+    elevation_bands: ElevationBandsConfig = Field(default_factory=ElevationBandsConfig)
+    forcing: dict[str, ForcingConfig] = Field(min_length=1)
+    runs: list[RunConfig] = Field(min_length=1)
+    retention: RetentionConfig = Field(default_factory=RetentionConfig)
+    #: where figures and other products are written (None = <data dir>/figures)
+    output_dir: Path | None = None
+    #: optional health check ping URL; keep it in an environment variable
+    healthcheck_url: str | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        if not _ID_RE.match(value):
+            raise ValueError(
+                f"id {value!r} must only contain letters, digits, '.', '_' and '-' "
+                "(it is used as a directory name)"
+            )
+        return value
+
+    @field_validator("forcing")
+    @classmethod
+    def _check_forcing_names(cls, value: dict[str, ForcingConfig]) -> dict:
+        for name in value:
+            _check_component_name(name)
+        return value
+
+    @field_validator("output_dir", "healthcheck_url", mode="before")
+    @classmethod
+    def _empty_is_none(cls, value: Any) -> Any:
+        return None if value == "" else value
+
+    @model_validator(mode="after")
+    def _check_runs(self) -> GlacierConfig:
+        keys: set[str] = set()
+        for run in self.runs:
+            if run.forcing not in self.forcing:
+                raise ValueError(
+                    f"run {run.key!r} references forcing {run.forcing!r}, which is "
+                    f"not defined under 'forcing' ({', '.join(self.forcing)})"
+                )
+            if run.key in keys:
+                raise ValueError(f"run {run.key!r} is listed twice")
+            keys.add(run.key)
+        return self
+
+    @property
+    def run_keys(self) -> list[str]:
+        return [run.key for run in self.runs]
+
+    @property
+    def live_forcing(self) -> list[str]:
+        """Names of the forcing sources with role ``live``."""
+        return [n for n, f in self.forcing.items() if f.role == "live"]
+
+    # ------------------------------------------------------------------ loading
+
+    @classmethod
+    def from_dict(
+        cls, data: dict[str, Any], *, source: str = "<dict>"
+    ) -> GlacierConfig:
+        """Build a configuration from a mapping (after environment expansion)."""
+        if not isinstance(data, dict):
+            raise ConfigError(
+                f"{source}: top level must be a mapping, got {type(data).__name__}"
+            )
+        try:
+            return cls.model_validate(expand_env(data))
+        except ValidationError as exc:
+            raise ConfigError(f"{source}: invalid configuration\n{exc}") from exc
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> GlacierConfig:
+        """Load and validate a ``glacier.yml`` file."""
+        path = Path(path)
+        if not path.is_file():
+            raise ConfigError(f"Configuration file not found: {path}")
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"{path}: not valid YAML\n{exc}") from exc
+        if data is None:
+            raise ConfigError(f"{path}: file is empty")
+        return cls.from_dict(data, source=str(path))
+
+
+def load_glacier_config(path: str | Path) -> GlacierConfig:
+    """Convenience wrapper around :meth:`GlacierConfig.from_yaml`."""
+    return GlacierConfig.from_yaml(path)

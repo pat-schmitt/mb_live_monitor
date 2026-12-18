@@ -1,0 +1,34 @@
+# Example glacier configuration: Hintereisferner (Ötztal Alps, Austria).
+#
+# Copy this file to <data_dir>/<id>/glacier.yml and adapt it. Values in
+# ${VAR:-default} form are read from the environment so that machine specific
+# settings never end up in version control.
+id: RGI60-11.00897
+name: Hintereisferner
+lat: 46.80
+lon: 10.76
+
+elevation_bands:
+  source: oggm_cluster      # outline + DEM from the OGGM data server, own bands
+  band_height: 30           # m
+
+forcing:
+  icon_ogd:                 # ICON-CH1 via MeteoSwiss OGD, runs 00/06/12/18 UTC
+    schedule: ["03:00", "09:00", "15:00", "21:00"]   # UTC, 3 h after each run
+    forecast_at: "03:00"    # fetch the multi-day forecast once a day
+  acinn_archive:            # historical COSMO-1 / ICON-CH1 GRIB files at ACINN
+    role: backfill
+    schedule: ["04:30"]
+    backfill_interval_days: 7
+
+runs:                       # every (model, forcing) combination to run
+  - {model: oggm,   forcing: icon_ogd}
+  - {model: cosipy, forcing: icon_ogd}
+  - {model: oggm,   forcing: acinn_archive}
+
+retention:
+  states: 5                 # keep the model states of the last 5 days
+  forecasts: 5              # keep the last 5 forecast files
+
+output_dir: ${MBLM_OUTPUT_DIR:-}            # empty: <data_dir>/<id>/figures
+healthcheck_url: ${MBLM_HEALTHCHECK_URL:-}  # empty: no health check pings
