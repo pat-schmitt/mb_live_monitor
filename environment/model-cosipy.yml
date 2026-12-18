@@ -1,0 +1,15 @@
+# Model "cosipy": the COupled Snowpack and Ice surface energy and mass balance
+# model in PYthon (https://github.com/cryotools/cosipy).
+#
+#   mamba env update -n mb_live_monitor -f environment/model-cosipy.yml
+#
+# Status: placeholder. The version pin (release or commit, upstream or fork)
+# is still to be decided; it will appear here, in pyproject.toml ([cosipy]
+# extra) and in docs/models/cosipy.md.
+name: mb_live_monitor
+channels:
+  - conda-forge
+dependencies:
+  - pip
+  # - pip:
+  #     - "cosipy @ git+https://github.com/cryotools/cosipy.git@<tag-or-commit>"

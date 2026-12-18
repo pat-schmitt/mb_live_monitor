@@ -1,0 +1,13 @@
+# Keeps the GitHub Actions used in .github/workflows up to date: Dependabot
+# opens a pull request when a new major version of an action is released.
+# Python dependencies are deliberately not covered here; their pins live in
+# environment/ and pyproject.toml and are changed by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
