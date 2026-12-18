@@ -22,6 +22,10 @@ class MissingDependencyError(MBLMError, ImportError):
     """
 
 
+class DataFileError(MBLMError):
+    """A data file (netCDF, JSON, ...) is missing, unreadable or inconsistent."""
+
+
 class ForcingError(MBLMError):
     """A forcing source could not deliver or store data."""
 

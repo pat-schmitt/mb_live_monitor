@@ -8,6 +8,10 @@
 *.log
 .ruff_cache/
 
+# IDE project files (whole folders; the template below only excludes parts)
+.idea/
+.vscode/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

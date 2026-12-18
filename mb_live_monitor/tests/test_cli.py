@@ -61,3 +61,23 @@ def test_config_paths_without_data_dir(example_config_path, capsys, monkeypatch)
     monkeypatch.delenv("MBLM_HEALTHCHECK_URL", raising=False)
     assert main(["config", "paths", str(example_config_path)]) == 1
     assert "MBLM_DATA_DIR" in capsys.readouterr().err
+
+
+def test_status(example_config_path, tmp_path, capsys, monkeypatch):
+    from mb_live_monitor.monitoring.status import record
+
+    monkeypatch.delenv("MBLM_OUTPUT_DIR", raising=False)
+    monkeypatch.delenv("MBLM_HEALTHCHECK_URL", raising=False)
+    args = ["status", str(example_config_path), "--data-dir", str(tmp_path)]
+    # nothing recorded yet: exit 0
+    assert main(args) == 0
+    assert "no steps recorded" in capsys.readouterr().out
+
+    status_file = tmp_path / "RGI60-11.00897" / "status.json"
+    record(status_file, "RGI60-11.00897", "forcing:icon_ogd", "ok")
+    record(
+        status_file, "RGI60-11.00897", "run:oggm__icon_ogd", "failed", message="boom"
+    )
+    assert main(args) == 1
+    out = capsys.readouterr().out
+    assert "forcing:icon_ogd" in out and "failed" in out and "boom" in out

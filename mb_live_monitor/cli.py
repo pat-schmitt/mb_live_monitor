@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from . import __version__
 from .config import GlacierConfig
 from .exceptions import MBLMError
+from .monitoring.status import load_status, problems, summary
 from .paths import GlacierPaths
 
 
@@ -40,7 +41,19 @@ def _build_parser() -> argparse.ArgumentParser:
     paths.add_argument("path", help="path to glacier.yml")
     paths.add_argument("--data-dir", help="data directory (default: $MBLM_DATA_DIR)")
 
+    status = sub.add_parser("status", help="print status.json of a glacier")
+    status.add_argument("path", help="path to glacier.yml")
+    status.add_argument("--data-dir", help="data directory (default: $MBLM_DATA_DIR)")
+
     return parser
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    config = GlacierConfig.from_yaml(args.path)
+    paths = GlacierPaths.for_config(config, args.data_dir)
+    status = load_status(paths.status_file, config.id)
+    print(summary(status))
+    return 1 if problems(status) else 0
 
 
 def _cmd_config_validate(args: argparse.Namespace) -> int:
@@ -77,6 +90,7 @@ _COMMANDS = {
     ("config", "validate"): _cmd_config_validate,
     ("config", "show"): _cmd_config_show,
     ("config", "paths"): _cmd_config_paths,
+    ("status", None): _cmd_status,
 }
 
 
