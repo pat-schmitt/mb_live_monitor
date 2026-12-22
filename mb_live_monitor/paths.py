@@ -5,7 +5,7 @@ All runtime data lives outside the repository under one data directory
 
     <data_dir>/<glacier_id>/
         glacier.yml
-        static/                      outline, DEM, elevation bands
+        static/                      elevation bands, OGGM glacier directory
         forcing/<source>/            historical_climate.nc, future_climate.nc, ...
         runs/<model>__<source>/      calibration/, state/, workdir/, smb/
         logs/
@@ -95,6 +95,11 @@ class GlacierPaths:
     @property
     def elevation_bands_file(self) -> Path:
         return self.static_dir / "elevation_bands.nc"
+
+    @property
+    def oggm_dir(self) -> Path:
+        """Preprocessed OGGM glacier directories (``<rgi id>/`` + archive)."""
+        return self.static_dir / "oggm"
 
     # ---------------------------------------------------------------- forcing
 

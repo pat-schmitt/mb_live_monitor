@@ -1,10 +1,12 @@
 """``mblm setup``: prepare the runtime directory of a glacier.
 
 Creates the directory tree, copies ``glacier.yml`` into it and stores the
-elevation bands as ``static/elevation_bands.nc``. Fetching outlines and
-DEMs (``elevation_bands.source: oggm`` / ``oggm_cluster``) is not available
-yet; until then the bands come from a file (``source: file`` with ``path``,
-or ``--bands``): a netCDF written by :meth:`ElevationBands.save` or an OGGM
+elevation bands as ``static/elevation_bands.nc``. Where the bands come
+from is ``elevation_bands.source``: the glacier's preprocessed OGGM
+directory, fetched from the OGGM data server into ``static/oggm/`` or
+taken from ``path`` (``oggm_cluster``: binned here, ``oggm``: OGGM's own
+table), or a ready bands file (``source: file`` with ``path``, or
+``--bands``): a netCDF written by :meth:`ElevationBands.save` or an OGGM
 ``elevation_band_flowline.csv``.
 """
 
@@ -15,8 +17,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import GlacierConfig
-from ..exceptions import ConfigError
 from ..glacier.elevation_bands import ElevationBands
+from ..glacier.sources import (
+    bands_from_gdir,
+    bands_from_gdir_table,
+    fetch_prepro_gdir,
+)
 from ..io.atomic import write_text
 from ..io.backups import rotate_old
 from ..paths import GlacierPaths
@@ -60,17 +66,54 @@ def load_bands_file(path: str | Path, *, band_height: float) -> ElevationBands:
     return bands
 
 
+def obtain_bands(
+    config: GlacierConfig,
+    paths: GlacierPaths,
+    *,
+    bands_file: str | Path | None = None,
+    refetch: bool = False,
+) -> ElevationBands:
+    """Bands as ``elevation_bands`` of the configuration prescribes.
+
+    ``bands_file`` wins over the configuration. For ``oggm_cluster`` and
+    ``oggm`` the OGGM directory is ``elevation_bands.path`` if set, else
+    fetched into ``static/oggm/`` (once; ``refetch`` downloads again).
+    """
+    settings = config.elevation_bands
+    if bands_file is not None:
+        return load_bands_file(bands_file, band_height=settings.band_height)
+    if settings.source == "file":
+        assert settings.path is not None  # guaranteed by the config validation
+        return load_bands_file(settings.path, band_height=settings.band_height)
+    if settings.path is not None:
+        gdir = Path(settings.path)
+    else:
+        gdir = fetch_prepro_gdir(
+            settings.rgi_id or config.id,
+            paths.oggm_dir,
+            base_url=settings.url,
+            border=settings.border,
+            level=settings.level,
+            force=refetch,
+        )
+    if settings.source == "oggm":
+        return bands_from_gdir_table(gdir, band_height=settings.band_height)
+    return bands_from_gdir(gdir, band_height=settings.band_height)
+
+
 def setup_glacier(
     config_path: str | Path,
     data_dir: str | Path | None = None,
     *,
     bands_file: str | Path | None = None,
     force: bool = False,
+    refetch: bool = False,
 ) -> tuple[GlacierContext, SetupReport]:
     """Create the runtime directory of the glacier described by ``config_path``.
 
-    ``bands_file`` overrides ``elevation_bands.path``; an existing bands
-    file in ``static/`` is kept unless ``force``.
+    ``bands_file`` overrides the configuration; an existing bands file in
+    ``static/`` is kept unless ``force``; ``refetch`` downloads the OGGM
+    directory again (and implies ``force``).
     """
     config_path = Path(config_path)
     config = GlacierConfig.from_yaml(config_path)
@@ -93,24 +136,15 @@ def setup_glacier(
 
     # elevation bands
     bands_target = paths.elevation_bands_file
-    source = config.elevation_bands.source
-    if bands_file is None and source == "file":
-        bands_file = config.elevation_bands.path
-    if bands_target.exists() and not force:
+    if bands_target.exists() and not (force or refetch):
         report.bands = f"kept existing {bands_target.name}"
-    elif bands_file is not None:
-        bands = load_bands_file(
-            bands_file, band_height=config.elevation_bands.band_height
-        )
+    else:
+        bands = obtain_bands(config, paths, bands_file=bands_file, refetch=refetch)
+        rotate_old(bands_target)
         bands.save(bands_target)
         report.bands = (
-            f"{bands.n} bands, {bands.total_area / 1e6:.2f} km2, from {bands_file}"
-        )
-    else:
-        raise ConfigError(
-            f"{config.id}: elevation bands from source {source!r} cannot be fetched "
-            "yet; provide a bands file (netCDF or OGGM elevation_band_flowline.csv) "
-            "with --bands or 'elevation_bands: {source: file, path: ...}'"
+            f"{bands.n} bands, {bands.total_area / 1e6:.2f} km2, "
+            f"{bands.band_height:g} m; {bands.source}"
         )
     logger.info("setup of %s done:\n%s", config.id, report.summary())
     return GlacierContext(config, paths, config_path=target), report

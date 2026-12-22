@@ -6,7 +6,8 @@ A run with its own ``python`` interpreter (a separate environment for a
 model whose dependencies conflict with the others) has its steps executed
 in a subprocess with that interpreter; the step records its outcome in
 ``status.json`` like any other and the orchestrator reads it back from
-there. Finally the figures of all runs are rebuilt and published.
+there. Finally the figures of all runs are rebuilt and published, and the
+outcome is signalled to ``healthcheck_url`` when one is configured.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import pandas as pd
 from ..config import RunConfig
 from ..exceptions import ConfigError
 from ..io.timeseries import utc_now
+from ..monitoring.healthcheck import ping
 from .context import GlacierContext
 from .figures import StepOutcome, make_figures, publish
 from .runs import RunOutcome, import_results, run_forecast, run_historical
@@ -34,6 +36,8 @@ Outcome = RunOutcome | StepOutcome
 @dataclass
 class DailyOutcome:
     outcomes: list[Outcome] = field(default_factory=list)
+    #: None: no health check configured; else whether the ping was received
+    healthcheck: bool | None = None
 
     @property
     def failed(self) -> list[Outcome]:
@@ -163,8 +167,14 @@ def run_daily(
     now: pd.Timestamp | None = None,
     figures: bool = True,
     force_subprocess: bool = False,
+    healthcheck: bool = True,
 ) -> DailyOutcome:
-    """Run the model steps of all (or the given) runs, then figures and publish."""
+    """Run the model steps of all (or the given) runs, then figures and publish.
+
+    With ``healthcheck`` (default) and a configured ``healthcheck_url`` the
+    outcome is pinged at the end: a success ping when no step failed, the
+    summary posted to the failure endpoint otherwise.
+    """
     outcome = DailyOutcome()
     selected = [ctx.run(k) for k in runs] if runs else list(ctx.config.runs)
     for run in selected:
@@ -184,4 +194,8 @@ def run_daily(
             pub = publish(ctx)
             if pub.state != "skipped":
                 outcome.outcomes.append(pub)
+    url = ctx.config.healthcheck_url
+    if healthcheck and url:
+        failed = "\n".join(f"{o.label}: {o.message}" for o in outcome.failed)
+        outcome.healthcheck = ping(url, ok=outcome.ok, message=failed or None)
     return outcome

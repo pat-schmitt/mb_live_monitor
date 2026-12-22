@@ -87,3 +87,13 @@ and `mblm run import <glacier.yml> --run <run>`.
 * A netCDF file does not open: replace it by its `_old` companion or by the
   newest file in the matching `archive/`, then rerun the step.
   `mblm smb <glacier.yml>` validates the smb files of every run.
+
+## `mblm run daily` failed but no alert arrived
+
+The health check ping is sent by `run daily` itself. If the process
+never ran (crontab broken, host down, lock held by a hanging run), no
+ping is sent at all and the service alarms after its grace period: check
+`cron.log` and the lock files under `<data_dir>/.locks/`. If the ping was
+sent but the service shows nothing, `mblm.log` has a line "health check
+... not reachable" or "answered <code>"; the URL in the environment file
+may be wrong or the host may lack outbound HTTPS.

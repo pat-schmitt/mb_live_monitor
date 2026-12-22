@@ -55,8 +55,14 @@ def test_setup_from_bands_file(tmp_path, minimal_config):
 def test_setup_from_oggm_csv_and_errors(tmp_path, minimal_config, data_dir):
     minimal_config["forcing"] = {"dummy_source": {}}
     minimal_config["runs"] = [{"model": "dummy_model", "forcing": "dummy_source"}]
-    cfg = _write_config(tmp_path, minimal_config)  # source: oggm_cluster (default)
-    with pytest.raises(ConfigError, match="cannot be fetched yet"):
+    # source oggm_cluster (default) pointed at an empty local "server"
+    minimal_config["elevation_bands"] = {"url": (tmp_path / "empty").as_uri()}
+    cfg = _write_config(tmp_path, minimal_config)
+    with pytest.raises(ConfigError, match="neither an RGI 6 id"):
+        setup_glacier(cfg, tmp_path / "d1")  # TEST-01 is no RGI id
+    minimal_config["elevation_bands"]["rgi_id"] = "RGI60-11.00897"
+    cfg = _write_config(tmp_path, minimal_config)
+    with pytest.raises(DataFileError, match="no preprocessed OGGM directory"):
         setup_glacier(cfg, tmp_path / "d1")
     csv = data_dir / "hef_oggm_elevation_bands.csv"
     ctx, report = setup_glacier(cfg, tmp_path / "d1", bands_file=csv)
@@ -69,6 +75,10 @@ def test_setup_from_oggm_csv_and_errors(tmp_path, minimal_config, data_dir):
 def test_setup_cli(tmp_path, minimal_config, data_dir, capsys):
     minimal_config["forcing"] = {"dummy_source": {}}
     minimal_config["runs"] = [{"model": "dummy_model", "forcing": "dummy_source"}]
+    minimal_config["elevation_bands"] = {
+        "url": (tmp_path / "empty").as_uri(),
+        "rgi_id": "RGI60-11.00897",
+    }
     cfg = _write_config(tmp_path, minimal_config)
     csv = data_dir / "hef_oggm_elevation_bands.csv"
     args = [str(cfg), "--data-dir", str(tmp_path / "d"), "--bands", str(csv)]
@@ -76,4 +86,4 @@ def test_setup_cli(tmp_path, minimal_config, data_dir, capsys):
     out = capsys.readouterr().out
     assert "41 bands" in out and "next:" in out
     assert main(["setup", str(cfg), "--data-dir", str(tmp_path / "d2")]) == 1
-    assert "cannot be fetched yet" in capsys.readouterr().err
+    assert "no preprocessed OGGM directory" in capsys.readouterr().err

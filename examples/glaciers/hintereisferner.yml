@@ -10,8 +10,10 @@ lat: 46.80
 lon: 10.76
 
 elevation_bands:
-  source: oggm_cluster      # outline + DEM from the OGGM data server, own bands
+  source: oggm_cluster      # preprocessed OGGM directory from the OGGM data server, binned here
   band_height: 30           # m
+  # url / border / level select another preprocessed set; rgi_id overrides id;
+  # path: an OGGM directory already on disk (no download)
 
 forcing:                    # keys are plugin names (mblm forcing list)
   icon_ogd:                 # ICON-CH1 via MeteoSwiss OGD, runs 00/06/12/18 UTC

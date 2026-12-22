@@ -117,10 +117,38 @@ state.
 
 ## Health checks and alerting
 
-Optional: when `healthcheck_url` is set, the daily run pings it on success
-(and posts the error on failure). The URL is a secret and belongs into an
-environment variable, never into the repository. E-mail alerting is not
-decided yet.
+Optional: when `healthcheck_url` is set, `mblm run daily` signals its
+outcome at the end (`monitoring/healthcheck.py`): a GET to the URL when no
+step failed, a POST of the failed steps and their messages to `<url>/fail`
+otherwise (the healthchecks.io convention; any service that accepts a
+plain GET works for the success case). A `waiting` step is not a failure.
+The service raises the alarm when the daily ping stays away, which also
+covers a crashed host or a broken crontab. A failed ping is logged and
+never stops the pipeline. E-mail alerting is not decided yet.
+
+Providing the URL in operation:
+
+1. Create one check per glacier at the service (healthchecks.io: period
+   1 day, grace long enough for a slow run, e.g. 2 h; the daily run time
+   is `mblm cron render`'s `run daily` line). Each check has its own ping
+   URL; the UUID in it is the secret.
+2. Put the URLs into the cron environment file (`~/.config/mblm/env`,
+   see `env.example`), one variable per glacier:
+   `MBLM_HEALTHCHECK_URL_HEF=https://<health check service>/<uuid>`.
+3. Reference the variable in that glacier's configuration:
+   `healthcheck_url: ${MBLM_HEALTHCHECK_URL_HEF:-}`. The `:-` default
+   keeps the configuration valid without the variable (then no ping is
+   sent), e.g. for a hand run in a shell that did not source the
+   environment file; without the default `mblm` refuses to start and
+   names the missing variable.
+
+The wrapper exports the file's variables before `mblm` starts, so the
+substitution happens at every run. The URL never appears in the
+repository, in the crontab or in the logs (they show only the host).
+`glacier.yml` in the data directory is a copy made by `mblm setup` and
+keeps the `${VAR}` reference, not the value. The failure endpoint
+(`<url>/fail`) is the healthchecks.io convention; a service without it
+still receives the success pings and alarms on their absence.
 
 ## Logs
 

@@ -143,6 +143,11 @@ def _build_parser() -> argparse.ArgumentParser:
     setup.add_argument(
         "--force", action="store_true", help="replace existing elevation bands"
     )
+    setup.add_argument(
+        "--refetch",
+        action="store_true",
+        help="download the OGGM glacier directory again (implies --force)",
+    )
 
     return parser
 
@@ -197,7 +202,11 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
     setup_logging(level=args.log_level.upper())
     ctx, report = setup_glacier(
-        args.path, args.data_dir, bands_file=args.bands, force=args.force
+        args.path,
+        args.data_dir,
+        bands_file=args.bands,
+        force=args.force,
+        refetch=args.refetch,
     )
     print(report.summary())
     print(

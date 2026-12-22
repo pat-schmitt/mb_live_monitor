@@ -220,14 +220,33 @@ def split_run_key(key: str) -> tuple[str, str]:
 
 
 class ElevationBandsConfig(_Strict):
-    """How the static elevation bands are obtained."""
+    """How the static elevation bands are obtained.
 
-    #: ``oggm_cluster``: outline and DEM from the OGGM data server, own
-    #: band computation; ``oggm``: bands from an OGGM glacier directory
-    #: (needs the ``oggm`` extra); ``file``: user supplied bands file
+    ``oggm_cluster``: the glacier's preprocessed OGGM directory is fetched
+    from the OGGM data server (or taken from ``path``) and the bands are
+    binned here from its DEM and glacier mask with ``band_height``.
+    ``oggm``: same directory, but OGGM's own ``elevation_band_flowline.csv``
+    is used as is. ``file``: a ready bands file at ``path`` (netCDF written
+    by ``ElevationBands.save`` or an OGGM band table).
+    """
+
     source: Literal["oggm_cluster", "oggm", "file"] = "oggm_cluster"
     band_height: float = Field(default=30.0, gt=0)
+    #: ``file``: the bands file; ``oggm_cluster``/``oggm``: an OGGM glacier
+    #: directory already on disk (nothing is downloaded then)
     path: Path | None = None
+    #: RGI id of the preprocessed directory; default: the glacier ``id``
+    rgi_id: str | None = None
+    #: base URL of the preprocessed directories (default: OGGM's current
+    #: default set); ``border`` and ``level`` select the subdirectory
+    url: str | None = None
+    border: int = Field(default=80, ge=10)
+    level: int = Field(default=3, ge=1, le=5)
+
+    @field_validator("url", "rgi_id", mode="before")
+    @classmethod
+    def _empty_is_none(cls, value: Any) -> Any:
+        return None if value == "" else value
 
     @model_validator(mode="after")
     def _check_path(self) -> ElevationBandsConfig:

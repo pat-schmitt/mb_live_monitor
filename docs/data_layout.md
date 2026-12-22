@@ -9,7 +9,9 @@ prints it for a configuration.
 <data_dir>/<glacier_id>/
 ├── glacier.yml                      configuration (see setup_glacier.md)
 ├── static/
-│   └── elevation_bands.nc           band heights and areas (OGGM binning), provenance in attrs
+│   ├── elevation_bands.nc           band heights and areas (OGGM binning), provenance in attrs
+│   └── oggm/<rgi_id>/               preprocessed OGGM glacier directory (DEM, mask, outline, calibration)
+│                                    + <rgi_id>.tar.gz as fetched; provenance.json inside (URL, date)
 ├── forcing/<source>/
 │   ├── historical_climate.nc        hourly, best guess, extended at every update
 │   ├── historical_climate_old.nc    previous version

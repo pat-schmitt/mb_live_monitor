@@ -176,7 +176,8 @@ mb_live_monitor/
                    registry, sources (one sub-package each)
   models/          base class (RunResult), registry, adapters (one sub-package each)
   importers/       base class, registry, the generic netcdf importer
-  glacier/         elevation bands and static data
+  glacier/         elevation bands (OGGM binning), fetch of OGGM's
+                   preprocessed glacier directories
   smb.py           the smb format: build, validate, read and extend the files
   state/           retained states, plausibility checks
   pipeline/        context (config -> plugins), forcing update and backfill,
@@ -190,5 +191,4 @@ mb_live_monitor/
 scripts/cron/      cron wrapper and environment file template
 ```
 
-The forcing sources, the model adapters and the health check follow in
-their own PRs.
+The forcing sources and the model adapters follow in their own PRs.

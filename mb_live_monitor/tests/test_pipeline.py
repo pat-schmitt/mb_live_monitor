@@ -9,7 +9,7 @@ import xarray as xr
 
 from mb_live_monitor.cli import main
 from mb_live_monitor.config import GlacierConfig
-from mb_live_monitor.exceptions import DataFileError
+from mb_live_monitor.exceptions import DataFileError, ModelError
 from mb_live_monitor.glacier.elevation_bands import ElevationBands
 from mb_live_monitor.io.timeseries import ceil_step, floor_step
 from mb_live_monitor.paths import GlacierPaths
@@ -530,3 +530,37 @@ def test_subprocess_runs(tmp_path, monkeypatch):
         and "exited with 3" in out.message
         and "boom" in out.message
     )
+
+
+# ------------------------------------------------------- health check
+
+
+def test_run_daily_pings_healthcheck(ctx, monkeypatch):
+    import mb_live_monitor.pipeline.daily as daily_mod
+
+    pings = []
+    monkeypatch.setattr(
+        daily_mod, "ping", lambda url, **kw: pings.append((url, kw)) or True
+    )
+    update_forcing(ctx, "dummy_source", now=NOW.replace(hour=3))
+    backfill(ctx, "dummy_source", now=NOW)
+    # no URL configured: no ping
+    result = run_daily(ctx, now=NOW, figures=False)
+    assert result.ok and result.healthcheck is None and pings == []
+    ctx.config.healthcheck_url = "https://hc.example.org/ping/abc"
+    result = run_daily(ctx, now=NOW, figures=False)
+    assert result.healthcheck is True
+    assert pings == [("https://hc.example.org/ping/abc", {"ok": True, "message": None})]
+    # a failure posts the failed steps
+    monkeypatch.setattr(
+        dummies.DummyModel,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(ModelError("boom")),
+    )
+    result = run_daily(ctx, now=NOW.replace(day=NOW.day + 1), figures=False)
+    assert not result.ok and pings[-1][1]["ok"] is False
+    # the historical step had nothing new to do (waiting); the forecast failed
+    assert pings[-1][1]["message"] == "dummy_model__dummy_source forecast: boom"
+    # switched off explicitly
+    run_daily(ctx, now=NOW, figures=False, healthcheck=False)
+    assert len(pings) == 2
