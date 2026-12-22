@@ -1,4 +1,4 @@
-"""Plugin registry used for forcing sources and models.
+"""Plugin registry used for forcing sources, models and importers.
 
 Built-in plugins are imported lazily by name, so importing the package
 never pulls in optional dependencies. A plugin registers itself with the

@@ -121,3 +121,7 @@ def test_forcing_and_models_list(capsys):
     assert main(["models", "list"]) == 0
     out = capsys.readouterr().out
     assert "dummy_model" in out and "oggm" in out and "cosipy" in out
+
+    assert main(["importers", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "netcdf" in out and "dummy_importer" in out and "loaded" in out

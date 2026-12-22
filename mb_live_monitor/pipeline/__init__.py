@@ -1,7 +1,11 @@
-"""The daily cycle: forcing update, model runs, mass balance, figures.
+"""The daily cycle: forcing update and backfill, model runs, imports.
 
-``schedule.py`` turns the per-source schedules of the glacier
-configurations into crontab lines. The step implementations
-(``update_forcing``, ``run_historical``, ``run_forecast``, ``compute_smb``,
-``make_figures``, ``daily``, ``backfill``) follow in the next PR.
+* ``context.py``: configuration, paths and plugin instances of one glacier;
+* ``forcing.py``: ``update_forcing`` (live) and ``backfill`` (gaps);
+* ``runs.py``: ``run_historical``, ``run_forecast``, ``import_results``,
+  each writing the smb files of its run;
+* ``daily.py``: ``run_daily``, all runs of a glacier in one go;
+* ``schedule.py``: crontab lines from the per-source schedules.
+
+Figures and publishing follow in the visualization steps.
 """

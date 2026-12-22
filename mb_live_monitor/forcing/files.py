@@ -109,10 +109,15 @@ class ForcingFiles:
             return None
         return first.tz_localize("UTC").to_pydatetime()
 
+    @property
+    def daily_how(self) -> dict[str, str]:
+        """Aggregation method per variable for hourly -> daily."""
+        return canon.daily_aggregation(self.variables)
+
     def write_daily(self) -> dict[str, Path]:
         """Derive the daily files from the hourly ones; returns what was written."""
         written: dict[str, Path] = {}
-        how = canon.daily_aggregation(self.variables)
+        how = self.daily_how
         for name, hourly, daily in (
             ("historical", self.historical, self.historical_daily),
             ("future", self.future, self.future_daily),

@@ -8,24 +8,28 @@ prints it for a configuration.
 ```
 <data_dir>/<glacier_id>/
 ├── glacier.yml                      configuration (see setup_glacier.md)
-├── static/                          outline, DEM, elevation bands (fetched, cached, provenance in attrs)
+├── static/
+│   └── elevation_bands.nc           band heights and areas (OGGM binning), provenance in attrs
 ├── forcing/<source>/
 │   ├── historical_climate.nc        hourly, best guess, extended at every update
 │   ├── historical_climate_old.nc    previous version
 │   ├── future_climate.nc            hourly forecast, replaced once a day
 │   ├── historical_climate_daily.nc  derived, complete days only
 │   ├── future_climate_daily.nc
+│   ├── cache/                       source specific (grid point selection, downloads)
 │   └── archive/                     dated copies of future files, last N kept
-├── runs/<model>__<source>/          one directory per (model, forcing) combination
+├── runs/<model>__<source>/          one directory per run (computed or imported)
 │   ├── calibration/                 calibrated parameters and the data used
-│   ├── state/                       state_YYYY-MM-DD.<ext>, last N kept; .invalid marks rejected states
-│   ├── workdir/                     model specific scratch (e.g. OGGM glacier directory)
+│   ├── state/                       state_YYYY-MM-DD.<ext>, one per model step, last N kept; .invalid marks rejected states
+│   ├── workdir/                     model specific scratch (e.g. OGGM glacier directory); imported runs: cache/ of the provider's file
 │   └── smb/
-│       ├── historical_smb.nc        per band and specific, extended daily
-│       ├── future_smb.nc            replaced daily
-│       └── archive/
+│       ├── historical_smb.nc        smb format (architecture.md): smb, smb_bands, components, area, time_bnds; extended every step
+│       ├── historical_smb_old.nc    previous version
+│       ├── future_smb.nc            replaced with every forecast run
+│       └── archive/                 dated copies of future_smb.nc, last N kept
 ├── figures/                         default output folder (override with output_dir)
 ├── logs/
+│   └── mblm.log                     rotating log of all steps (plus cron.log from the crontab lines)
 └── status.json                      health of every step; `mblm status`
 ```
 

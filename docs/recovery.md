@@ -1,8 +1,5 @@
 # Recovery: a glacier stopped updating
 
-> Work in progress: the commands referenced here arrive with the pipeline
-> PR. The structure of this page (one section per status) is fixed.
-
 Start with
 
 ```bash
@@ -11,50 +8,77 @@ mblm status <glacier.yml>
 
 and look at the state of each step. Then follow the section below.
 Everything the monitor writes is atomic and backed up, so no step can be
-made worse by running it again.
+made worse by running it again. All commands take `--data-dir` unless
+`MBLM_DATA_DIR` is set.
 
 ## `forcing:<source>` is `failed` or `stale`
 
 The source could not be reached or delivered nothing new.
 
-1. Check the log in `<glacier>/logs/` for the error (network, API change,
+1. Check `<glacier>/logs/mblm.log` for the error (network, API change,
    credentials).
-2. Run the update by hand: `mblm forcing update <glacier> <source>`.
-3. Gaps up to the source's limit are filled automatically from older runs
-   at the next successful update. Longer gaps: `mblm forcing backfill
-   <glacier> <archive_source> --from <date>`.
+2. Run the update by hand: `mblm forcing update <glacier.yml> <source>`
+   (add `--forecast` if the forecast of the day was missed).
+3. Hours that the live source no longer offers are gaps:
+   `mblm forcing backfill <glacier.yml> <source> --force` fetches them from
+   the source's archive (or from a separate archive source, if that is
+   what fills this file). The update reports the number of missing days
+   in its details; models wait at the first gap until it is closed.
 4. The previous version of the file is in `historical_climate_old.nc` if
    the new one looks wrong.
 
+## `forcing:<source>:backfill` is `waiting` or `failed`
+
+`waiting`: days are still missing after the backfill, typically because
+the archive does not have them yet; nothing to do, the next scheduled
+backfill retries. `failed`: a request raised; the message names the first
+failing range, the log has the details. `--from <date>` extends the period
+to check, `--force` ignores the interval.
+
 ## `run:<run>:historical` is `waiting`
 
-The forcing for the day was incomplete when the run was due. Nothing to do
-once the forcing is fixed; otherwise `mblm run historical <glacier> --run
-<run> --date <date>`.
+Normal between the first forcing update of a day and the complete day, or
+while a gap waits for the backfill; the message says which. If it stays
+`waiting` for days, look at the forcing of that run (`mblm status`,
+`forcing:<source>` details: `missing_days`, `first_missing_day`).
 
 ## `run:<run>:historical` is `failed` (model error)
 
 1. Read the traceback in the log.
-2. The last valid state is kept; list them with `ls runs/<run>/state/`.
-3. Rerun from a known good state: `mblm restart <glacier> --run <run>
-   --from-date <date of a valid state>`. This reruns every day since then.
+2. The states at the end of every step are kept (last `retention.states`):
+   `ls runs/<run>/state/`.
+3. Rerun from a known good state:
+   `mblm run historical <glacier.yml> --run <run> --from-date <date>`
+   reruns every step since the newest valid state at or before that date
+   and overwrites the smb file where it overlaps.
 
-## State rejected (`state_implausible`)
+## State rejected (plausibility check)
 
-The model produced a state outside the plausible ranges; it was renamed to
-`state_<date>.invalid.<ext>` with the reason in a `.txt` next to it and
-**not** used. Inspect it, fix the cause (bad forcing values, calibration),
-then `mblm restart ... --from-date` as above.
+The model produced a state outside the plausible ranges; the run stops
+there with `failed`, the state is not saved and the step is not written
+to the smb file. Inspect the forcing of that step and the calibration,
+fix the cause, then run `mblm run daily` again (it resumes at the last
+valid state) or `--from-date` as above.
 
-## No state at all (`state_missing`)
+## No state at all
 
-Only after a fresh setup or if the state directory was deleted: create the
-first state per `docs/models/<model>.md`, then `mblm run daily`.
+After a fresh setup the first `run historical` creates the initial state
+at the first complete step of the forcing (`forcing.<source>.start` if
+set); nothing to do by hand unless `docs/models/<model>.md` says otherwise
+(calibration, spin-up).
 
-## `smb:<run>` or `figures` failed
+## `run:<run>:forecast` is `waiting` or `failed`
 
-These steps only read model output and write derived files. Rerun them:
-`mblm smb <glacier> --run <run>` and `mblm figures <glacier>`.
+`waiting`: no `future_climate.nc` yet, or the forecast is shorter than one
+model step. `failed`: the model raised; rerun with
+`mblm run forecast <glacier.yml> --run <run>` after fixing the cause. The
+last good forecast is in `runs/<run>/smb/archive/`.
+
+## `run:<run>:import` is `failed`
+
+The provider's file could not be fetched or converted; the message says
+which. Check the `source` entry of the run (`url`/`path`, `options.rename`)
+and `mblm run import <glacier.yml> --run <run>`.
 
 ## Corrupt files
 
@@ -62,3 +86,4 @@ These steps only read model output and write derived files. Rerun them:
   afresh automatically.
 * A netCDF file does not open: replace it by its `_old` companion or by the
   newest file in the matching `archive/`, then rerun the step.
+  `mblm smb <glacier.yml>` validates the smb files of every run.

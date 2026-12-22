@@ -8,6 +8,8 @@ whether a state is plausible.
 Mass balance is returned per elevation band as a DataArray with dims
 ``("time", "band")`` in kg m-2 per time step (positive = mass gain), from
 which :mod:`mb_live_monitor.smb` derives the specific mass balance.
+Components use the GlacierMIP4 names (``acc``, ``melt``, ``refreeze``, ...;
+all positive); a dynamic model may add glacier-wide ``mass`` and ``area``.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from ..config import GlacierConfig, RunConfig
 from ..exceptions import ModelError, StateError
 from ..glacier.elevation_bands import ElevationBands
 from ..paths import GlacierPaths
+from ..smb import COMPONENTS
 from ..state.store import DateLike, StateStore
 
 BAND = "band"
@@ -40,7 +43,15 @@ class RunResult:
     state: Any
     #: mass balance per band, dims ("time", "band"), kg m-2 per time step
     mb_bands: xr.DataArray
-    #: anything else worth keeping (melt, accumulation, ...), model specific
+    #: GlacierMIP4 components (keys of :data:`mb_live_monitor.smb.COMPONENTS`),
+    #: each with dims ("time",) glacier-wide or ("time", "band") per band,
+    #: in the units of the component (kg m-2 per step for amounts), positive
+    components: dict[str, xr.DataArray] = field(default_factory=dict)
+    #: glacier mass (kg) per step, dynamic models only
+    mass: xr.DataArray | None = None
+    #: glacier area (m2) per step, dynamic models only (static: band area)
+    area: xr.DataArray | None = None
+    #: anything else worth logging (scalars), model specific
     diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
@@ -55,6 +66,10 @@ class MassBalanceModel(ABC):
     #: canonical forcing variables the model needs
     required_variables: ClassVar[frozenset[str]] = frozenset({"tas", "pr"})
     #: forcing time step the model consumes: ``"1D"`` or ``"1h"``
+    forcing_step: ClassVar[str] = "1D"
+    #: step of the model's output and of its runs: ``"1D"`` (daily models),
+    #: ``"MS"`` (monthly, e.g. PyGEM), ``"YS"`` (annual). The pipeline runs
+    #: the model only for complete steps and labels the output accordingly.
     time_step: ClassVar[str] = "1D"
     #: file suffix of saved states
     state_suffix: ClassVar[str] = ".nc"
@@ -101,7 +116,8 @@ class MassBalanceModel(ABC):
 
     @property
     def daily(self) -> bool:
-        return pd.Timedelta(self.time_step) >= pd.Timedelta("1D")
+        """True if the model consumes daily (not hourly) forcing."""
+        return pd.Timedelta(self.forcing_step) >= pd.Timedelta("1D")
 
     # ---------------------------------------------------------- interface
 
@@ -162,7 +178,7 @@ class MassBalanceModel(ABC):
 
     @staticmethod
     def check_result(result: RunResult, bands: ElevationBands) -> RunResult:
-        """Validate the shape of ``result.mb_bands`` against ``bands``."""
+        """Validate shapes and names of a :class:`RunResult` against ``bands``."""
         da = result.mb_bands
         if tuple(da.dims) != (TIME, BAND):
             raise ModelError(f"mb_bands must have dims ('time', 'band'), got {da.dims}")
@@ -170,4 +186,26 @@ class MassBalanceModel(ABC):
             raise ModelError(
                 f"mb_bands has {da.sizes[BAND]} bands, glacier has {bands.n}"
             )
+        n_time = da.sizes[TIME]
+        for name, comp in result.components.items():
+            if name not in COMPONENTS:
+                raise ModelError(
+                    f"unknown component {name!r}; use GlacierMIP4 names: "
+                    + ", ".join(COMPONENTS)
+                )
+            if tuple(comp.dims) not in ((TIME,), (TIME, BAND)):
+                raise ModelError(
+                    f"component {name!r} must have dims ('time',) or "
+                    f"('time', 'band'), got {comp.dims}"
+                )
+            if comp.sizes[TIME] != n_time:
+                raise ModelError(
+                    f"component {name!r} has {comp.sizes[TIME]} time steps, "
+                    f"mb_bands has {n_time}"
+                )
+        for name, series in (("mass", result.mass), ("area", result.area)):
+            if series is not None and (
+                tuple(series.dims) != (TIME,) or series.sizes[TIME] != n_time
+            ):
+                raise ModelError(f"{name} must have dims ('time',) with {n_time} steps")
         return result

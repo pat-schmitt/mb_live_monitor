@@ -92,6 +92,72 @@ def test_invalid_configs_raise_config_error(minimal_config, mutate, message):
         GlacierConfig.from_dict(data)
 
 
+def test_imported_run(minimal_config):
+    minimal_config["forcing"] = {}
+    minimal_config["runs"] = [
+        {
+            "model": "glogem",
+            "forcing": "era5",
+            "kind": "imported",
+            "source": {"importer": "netcdf", "url": "https://example.org/x.nc"},
+        }
+    ]
+    config = GlacierConfig.from_dict(minimal_config)
+    run = config.runs[0]
+    assert run.imported and run.key == "glogem__era5"
+    assert run.source.importer == "netcdf" and run.source.path is None
+    assert config.imported_runs == [run] and config.computed_runs == []
+    assert config.live_forcing == [] and config.daily_run_time == "04:00"
+    assert config.run("glogem__era5") is run
+    with pytest.raises(ConfigError, match="unknown run"):
+        config.run("x__y")
+    # a computed run next to it still needs its forcing and a live source
+    minimal_config["runs"].append({"model": "m", "forcing": "src"})
+    with pytest.raises(ConfigError, match="not defined under 'forcing'"):
+        GlacierConfig.from_dict(minimal_config)
+    minimal_config["forcing"] = {"src": {"role": "backfill"}}
+    with pytest.raises(ConfigError, match="for computed runs"):
+        GlacierConfig.from_dict(minimal_config)
+
+
+@pytest.mark.parametrize(
+    "mutate, message",
+    [
+        (lambda c: c["runs"][0].__setitem__("kind", "imported"), "no 'source'"),
+        (
+            lambda c: c["runs"][0].__setitem__("source", {"importer": "netcdf"}),
+            "not 'kind: imported'",
+        ),
+        (lambda c: c["runs"][0].__setitem__("kind", "guessed"), "kind"),
+        (lambda c: c.__setitem__("rgi7_id", "bad id"), "rgi7_id"),
+        (lambda c: c["forcing"]["src"].__setitem__("start", "yesterday"), "start"),
+    ],
+)
+def test_invalid_run_kinds(minimal_config, mutate, message):
+    data = copy.deepcopy(minimal_config)
+    mutate(data)
+    with pytest.raises(ConfigError, match=message):
+        GlacierConfig.from_dict(data)
+
+
+def test_new_fields(minimal_config):
+    from datetime import date
+    from pathlib import Path
+
+    minimal_config["rgi7_id"] = "RGI2000-v7.0-G-11-00897"
+    minimal_config["forcing"]["src"]["start"] = "2026-01-01"
+    minimal_config["runs"][0]["python"] = "/opt/envs/other/bin/python"
+    config = GlacierConfig.from_dict(minimal_config)
+    assert config.rgi7_id == "RGI2000-v7.0-G-11-00897"
+    assert config.forcing["src"].start == date(2026, 1, 1)
+    assert config.runs[0].python == Path("/opt/envs/other/bin/python")
+    assert config.runs[0].kind == "computed" and not config.runs[0].imported
+    minimal_config["rgi7_id"] = ""
+    minimal_config["runs"][0]["python"] = ""
+    config = GlacierConfig.from_dict(minimal_config)
+    assert config.rgi7_id is None and config.runs[0].python is None
+
+
 def test_run_key_roundtrip():
     assert split_run_key(run_key("oggm", "icon_ogd")) == ("oggm", "icon_ogd")
     for bad in ["oggm", "__x", "x__", "oggm-icon_ogd"]:

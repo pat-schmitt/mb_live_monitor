@@ -92,6 +92,10 @@ class GlacierPaths:
     def default_output_dir(self) -> Path:
         return self.root / "figures"
 
+    @property
+    def elevation_bands_file(self) -> Path:
+        return self.static_dir / "elevation_bands.nc"
+
     # ---------------------------------------------------------------- forcing
 
     def forcing_dir(self, source: str) -> Path:

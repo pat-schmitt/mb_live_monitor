@@ -15,8 +15,8 @@ from mb_live_monitor.forcing.files import ForcingFiles
 from mb_live_monitor.glacier.elevation_bands import ElevationBands
 from mb_live_monitor.models.base import RunResult
 from mb_live_monitor.paths import GlacierPaths
-from mb_live_monitor.smb import smb_dataset
-from mb_live_monitor.tests.dummies import DummyModel, DummySource
+from mb_live_monitor.smb import compute_smb
+from mb_live_monitor.tests.dummies import DummyModel, DummyMonthlyModel, DummySource
 
 
 @pytest.fixture
@@ -94,6 +94,23 @@ def test_check_result(setup):
             RunResult(None, xr.DataArray(np.zeros((2, 2)), dims=("time", "band"))),
             bands,
         )
+    mb = xr.DataArray(np.zeros((2, 3)), dims=("time", "band"))
+    series = xr.DataArray(np.zeros(2), dims=("time",))
+    assert DummyModel.check_result(
+        RunResult(None, mb, components={"acc": series, "melt": mb}, area=series), bands
+    )
+    with pytest.raises(ModelError, match="unknown component"):
+        DummyModel.check_result(RunResult(None, mb, components={"x": series}), bands)
+    with pytest.raises(ModelError, match="dims"):
+        DummyModel.check_result(
+            RunResult(None, mb, components={"acc": mb.transpose()}), bands
+        )
+    with pytest.raises(ModelError, match="time steps"):
+        DummyModel.check_result(
+            RunResult(None, mb, components={"acc": series.isel(time=[0])}), bands
+        )
+    with pytest.raises(ModelError, match="mass must have dims"):
+        DummyModel.check_result(RunResult(None, mb, mass=mb), bands)
 
 
 def test_run_end_to_end(setup):
@@ -119,9 +136,31 @@ def test_run_end_to_end(setup):
     # colder with height: the top band melts least
     assert result.mb_bands.sum("time").values[2] > result.mb_bands.sum("time").values[0]
     assert result.diagnostics["melt"] > 0
+    assert set(result.components) == {"acc", "melt"}
+    assert float(result.components["melt"].sum()) == pytest.approx(
+        result.diagnostics["melt"]
+    )
     assert model.check_state(result.state) == []
     model.save_checked(result.state, t1)
     assert model.load_latest()[1]["valid_at"] == "2026-06-05"
 
-    ds = smb_dataset(result.mb_bands, bands)
-    assert ds["mb_specific"].size == 3
+    ds = compute_smb(result, bands, step=model.time_step)
+    assert ds["smb"].size == 3 and ds["melt_bands"].shape == (3, 3)
+    np.testing.assert_allclose(
+        ds["smb"].values, (ds["acc"] - ds["melt"]).values, rtol=1e-6
+    )
+
+    # the monthly variant aggregates the same run to calendar months
+    monthly = DummyMonthlyModel(
+        model.run_config.model_copy(update={"model": "dummy_monthly"}),
+        model.glacier,
+        paths,
+    )
+    assert monthly.time_step == "MS" and monthly.daily
+    out = monthly.run(state, forcing, bands, t0, t1)
+    assert out.mb_bands.sizes["time"] == 1
+    np.testing.assert_allclose(
+        out.mb_bands.values[0], result.mb_bands.sum("time").values
+    )
+    ds_m = compute_smb(out, bands, step=monthly.time_step)
+    assert ds_m["time_bnds"].values[0, 1] == np.datetime64("2026-07-01")

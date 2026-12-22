@@ -1,6 +1,7 @@
 # Setting up a glacier
 
-> Work in progress: steps 3 to 5 need the pipeline and model PRs.
+> Work in progress: `mblm setup` and the model adapters are still to come;
+> the pipeline steps of 3 to 5 exist.
 
 ## 1. Write `glacier.yml`
 
@@ -8,18 +9,21 @@ Start from `examples/glaciers/hintereisferner.yml`. Fields:
 
 | Field | Meaning |
 |---|---|
-| `id` | directory-safe identifier, e.g. the RGI id |
+| `id` | directory-safe identifier, the RGI 6 id (used by the website) |
+| `rgi7_id` | optional RGI 7 id, written into the smb files (imported output and newer models use it) |
 | `name`, `lat`, `lon` | metadata and the point for which forcing is extracted |
 | `elevation_bands` | where the glacier geometry comes from (see below); `band_height` in m (default 30, OGGM's bin size) |
-| `forcing.<source>` | `schedule` (UTC times of updates), `forecast_at` (UTC time of the daily forecast fetch), `role` (`live` or `backfill`), `backfill_interval_days`, source `options` |
-| `runs` | list of `{model, forcing}` combinations to run; every combination gets its own directory |
+| `forcing.<source>` | `schedule` (UTC times of updates), `forecast_at` (UTC time of the daily forecast fetch), `role` (`live` or `backfill`), `backfill_interval_days`, `start` (first day the historical file should cover; the backfill fills from here, the first model state is taken here), source `options`. The key is the source's plugin name. |
+| `runs` | list of runs; `{model, forcing}` for a computed run (every combination gets its own directory), plus `kind: imported` and `source: {importer, url or path, options}` for output fetched from elsewhere (model and forcing are then labels); optional `options` for the model and `python` (interpreter of another environment for this run; accepted now, honoured by `run daily` once the per-run subprocess exists) |
 | `retention` | how many model states and forecast files to keep |
 | `output_dir` | where figures go (default `<data_dir>/<id>/figures`) |
 | `healthcheck_url` | optional ping URL; keep it in an environment variable |
-| `daily_run_at` | optional UTC time of the daily model run (default: 30 min after the earliest update of a live source) |
+| `daily_run_at` | optional UTC time of the daily model run (default: 30 min after the earliest update of a live source, 04:00 without one) |
 
-At least one forcing source must have `role: live`. `mblm forcing list`
-and `mblm models list` show which names are available in the installation.
+A computed run needs its forcing source under `forcing`, and at least one
+source must have `role: live`; a glacier with imported runs only needs no
+forcing at all. `mblm forcing list`, `mblm models list` and
+`mblm importers list` show which names are available in the installation.
 
 `${VAR}` and `${VAR:-default}` are expanded from the environment, so the
 file can be shared without machine-specific values.
@@ -51,18 +55,24 @@ way as `oggm_cluster`; until then convert them to a bands file.
 
 ## 2. Create the directory
 
-`mblm setup my_glacier.yml` (coming with the pipeline PR) creates the tree,
-copies the configuration to `<data_dir>/<id>/glacier.yml`, fetches the
-static data and computes the elevation bands.
+`mblm setup my_glacier.yml` (coming with the visualization) creates
+the tree, copies the configuration to `<data_dir>/<id>/glacier.yml`,
+fetches the static data and computes the elevation bands. Until then any
+pipeline command creates the tree, and the bands must be stored as
+`<data_dir>/<id>/static/elevation_bands.nc` (`ElevationBands.save`).
 
 ## 3. Initial forcing
 
-Build `historical_climate.nc` for the calibration period from an archive
-source (`mblm forcing backfill`), then let the live source take over.
+Set `forcing.<source>.start` to the first day the run should cover and
+build `historical_climate.nc` with `mblm forcing backfill my_glacier.yml
+<source> --force` (from the source's own archive, or a separate archive
+source for runs driven by it); then let the live updates take over.
 
 ## 4. Calibrate and create the first state
 
-Per run, following `docs/models/<model>.md`.
+Per run, following `docs/models/<model>.md`. Without a stored state the
+first `mblm run daily` calls the model's `initial_state` at the first step
+boundary the forcing covers from `start` on.
 
 ## 5. Schedule
 

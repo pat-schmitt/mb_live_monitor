@@ -29,7 +29,14 @@ mblm config validate examples/glaciers/hintereisferner.yml
 mblm config paths examples/glaciers/hintereisferner.yml --data-dir /path/to/data
 mblm forcing list            # which forcing sources this installation provides
 mblm models list             # which models
+mblm importers list          # which importers of external output
 mblm cron render examples/glaciers/hintereisferner.yml --data-dir /path/to/data
+
+# the steps the crontab calls (see docs/operations.md)
+mblm forcing update   hef.yml icon_ogd --data-dir /path/to/data
+mblm forcing backfill hef.yml acinn_archive --data-dir /path/to/data
+mblm run daily        hef.yml --data-dir /path/to/data
+mblm status           hef.yml --data-dir /path/to/data
 ```
 
 ## Documentation
@@ -42,7 +49,7 @@ mblm cron render examples/glaciers/hintereisferner.yml --data-dir /path/to/data
 | [docs/setup_glacier.md](docs/setup_glacier.md) | adding a glacier |
 | [docs/operations.md](docs/operations.md) | cron, schedules, logs, status |
 | [docs/recovery.md](docs/recovery.md) | what to do when a glacier stops updating |
-| [docs/adding_a_forcing_source.md](docs/adding_a_forcing_source.md), [docs/adding_a_model.md](docs/adding_a_model.md) | extending the monitor |
+| [docs/adding_a_forcing_source.md](docs/adding_a_forcing_source.md), [docs/adding_a_model.md](docs/adding_a_model.md), [docs/adding_an_importer.md](docs/adding_an_importer.md) | extending the monitor |
 | [docs/forcing/](docs/forcing), [docs/models/](docs/models) | one page per source and per model |
 
 ## Development

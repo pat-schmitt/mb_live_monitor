@@ -1,9 +1,10 @@
 """Command line interface ``mblm``.
 
-Available: ``config``, ``status``, ``cron render``, ``forcing list`` and
-``models list``. The pipeline commands (``forcing update|backfill``,
-``run daily|historical|forecast``, ``smb``, ``figures``, ``restart``) are
-added together with the pipeline steps.
+Inspection: ``config validate|show|paths``, ``status``, ``cron render``,
+``forcing list``, ``models list``, ``importers list``, ``smb``.
+Pipeline steps (what the crontab calls): ``forcing update|backfill``,
+``run daily|historical|forecast|import``. The figure and publish commands
+follow with the visualization.
 """
 
 from __future__ import annotations
@@ -67,12 +68,174 @@ def _build_parser() -> argparse.ArgumentParser:
     forcing = sub.add_parser("forcing", help="forcing sources")
     forcing_sub = forcing.add_subparsers(dest="subcommand", required=True)
     forcing_sub.add_parser("list", help="list known forcing sources and their status")
+    update = forcing_sub.add_parser(
+        "update", help="fetch the newest data of a source (cron step)"
+    )
+    _glacier_args(update)
+    update.add_argument("source", help="forcing source name from glacier.yml")
+    update.add_argument(
+        "--forecast",
+        action="store_true",
+        help="fetch the multi-day forecast now, regardless of forecast_at",
+    )
+    backfill = forcing_sub.add_parser(
+        "backfill", help="close gaps of the historical file from the archive"
+    )
+    _glacier_args(backfill)
+    backfill.add_argument("source", help="forcing source name from glacier.yml")
+    backfill.add_argument(
+        "--from", dest="start", help="first day to cover (default: source start)"
+    )
+    backfill.add_argument(
+        "--force", action="store_true", help="run even if the interval has not passed"
+    )
 
     models = sub.add_parser("models", help="mass balance models")
     models_sub = models.add_subparsers(dest="subcommand", required=True)
     models_sub.add_parser("list", help="list known models and their status")
 
+    importers = sub.add_parser("importers", help="importers of external output")
+    importers_sub = importers.add_subparsers(dest="subcommand", required=True)
+    importers_sub.add_parser("list", help="list known importers and their status")
+
+    run = sub.add_parser("run", help="model runs")
+    run_sub = run.add_subparsers(dest="subcommand", required=True)
+    daily = run_sub.add_parser(
+        "daily", help="historical + forecast run (or import) of every run (cron step)"
+    )
+    _glacier_args(daily)
+    daily.add_argument("--run", action="append", help="only this run key (repeatable)")
+    historical = run_sub.add_parser(
+        "historical", help="advance a run as far as the forcing is complete"
+    )
+    _glacier_args(historical)
+    historical.add_argument("--run", action="append", help="run key (repeatable)")
+    historical.add_argument(
+        "--from-date",
+        help="rerun from the newest state at or before this date (recovery)",
+    )
+    forecast = run_sub.add_parser("forecast", help="forecast run from the newest state")
+    _glacier_args(forecast)
+    forecast.add_argument("--run", action="append", help="run key (repeatable)")
+    imp = run_sub.add_parser("import", help="fetch the output of imported runs")
+    _glacier_args(imp)
+    imp.add_argument("--run", action="append", help="run key (repeatable)")
+
+    smb = sub.add_parser("smb", help="check and summarize the smb files of the runs")
+    _glacier_args(smb)
+    smb.add_argument("--run", action="append", help="run key (repeatable)")
+
     return parser
+
+
+def _glacier_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("path", help="path to glacier.yml")
+    parser.add_argument("--data-dir", help="data directory (default: $MBLM_DATA_DIR)")
+    parser.add_argument(
+        "--log-level", default="INFO", help="DEBUG, INFO (default), WARNING, ERROR"
+    )
+
+
+def _context(args: argparse.Namespace):
+    """Build the glacier context and start logging into its log directory."""
+    from .monitoring.logging import setup_logging
+    from .pipeline.context import GlacierContext
+
+    ctx = GlacierContext.load(args.path, args.data_dir)
+    setup_logging(ctx.paths.logs_dir / "mblm.log", level=args.log_level.upper())
+    return ctx
+
+
+def _selected_runs(ctx, keys: list[str] | None) -> list:
+    return [ctx.run(k) for k in keys] if keys else list(ctx.config.runs)
+
+
+def _report(outcomes) -> int:
+    """Print one line per outcome; exit code 1 if anything failed."""
+    failed = False
+    for o in outcomes:
+        label = f"{o.run} {o.step}" if hasattr(o, "run") else f"forcing {o.source}"
+        text = f"{label}: {o.state}"
+        if o.message:
+            text += f" ({o.message})"
+        print(text)
+        failed = failed or o.state == "failed"
+    return 1 if failed else 0
+
+
+def _cmd_forcing_update(args: argparse.Namespace) -> int:
+    from .pipeline.forcing import update_forcing
+
+    ctx = _context(args)
+    forecast = True if args.forecast else None
+    return _report([update_forcing(ctx, args.source, forecast=forecast)])
+
+
+def _cmd_forcing_backfill(args: argparse.Namespace) -> int:
+    from .pipeline.forcing import backfill
+
+    ctx = _context(args)
+    return _report([backfill(ctx, args.source, start=args.start, force=args.force)])
+
+
+def _cmd_run_daily(args: argparse.Namespace) -> int:
+    from .pipeline.daily import run_daily
+
+    ctx = _context(args)
+    return _report(run_daily(ctx, runs=args.run).outcomes)
+
+
+def _cmd_run_historical(args: argparse.Namespace) -> int:
+    from .pipeline.runs import run_historical
+
+    ctx = _context(args)
+    runs = [r for r in _selected_runs(ctx, args.run) if not r.imported]
+    return _report([run_historical(ctx, r, from_date=args.from_date) for r in runs])
+
+
+def _cmd_run_forecast(args: argparse.Namespace) -> int:
+    from .pipeline.runs import run_forecast
+
+    ctx = _context(args)
+    runs = [r for r in _selected_runs(ctx, args.run) if not r.imported]
+    return _report([run_forecast(ctx, r) for r in runs])
+
+
+def _cmd_run_import(args: argparse.Namespace) -> int:
+    from .pipeline.runs import import_results
+
+    ctx = _context(args)
+    runs = [r for r in _selected_runs(ctx, args.run) if r.imported]
+    return _report([import_results(ctx, r) for r in runs])
+
+
+def _cmd_smb(args: argparse.Namespace) -> int:
+    from .exceptions import DataFileError
+    from .pipeline.context import GlacierContext
+
+    ctx = GlacierContext.load(args.path, args.data_dir)
+    code = 0
+    for run in _selected_runs(ctx, args.run):
+        files = ctx.smb_files(run)
+        for which in ("historical", "future"):
+            path = files.path(which)
+            if not path.exists():
+                print(f"{run.key} {which}: no file")
+                continue
+            try:
+                ds = files.load(which)
+            except DataFileError as exc:
+                print(f"{run.key} {which}: INVALID ({exc})")
+                code = 1
+                continue
+            start = str(ds.time.values[0])[:10]
+            end = str(ds.time_bnds.values[-1, 1])[:10]
+            total = float(ds["smb"].sum())
+            print(
+                f"{run.key} {which}: {ds.time.size} step(s) {start} to {end}, "
+                f"sum {total:.0f} kg m-2"
+            )
+    return code
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -155,6 +318,12 @@ def _cmd_models_list(args: argparse.Namespace) -> int:
     return _print_plugins(registry)
 
 
+def _cmd_importers_list(args: argparse.Namespace) -> int:
+    from .importers.registry import registry
+
+    return _print_plugins(registry)
+
+
 _COMMANDS = {
     ("config", "validate"): _cmd_config_validate,
     ("config", "show"): _cmd_config_show,
@@ -162,7 +331,15 @@ _COMMANDS = {
     ("status", None): _cmd_status,
     ("cron", "render"): _cmd_cron_render,
     ("forcing", "list"): _cmd_forcing_list,
+    ("forcing", "update"): _cmd_forcing_update,
+    ("forcing", "backfill"): _cmd_forcing_backfill,
     ("models", "list"): _cmd_models_list,
+    ("importers", "list"): _cmd_importers_list,
+    ("run", "daily"): _cmd_run_daily,
+    ("run", "historical"): _cmd_run_historical,
+    ("run", "forecast"): _cmd_run_forecast,
+    ("run", "import"): _cmd_run_import,
+    ("smb", None): _cmd_smb,
 }
 
 

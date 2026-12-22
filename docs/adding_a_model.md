@@ -13,8 +13,11 @@ JSON state).
    `mb_live_monitor.models.<name>`, listed in `models/registry.py:BUILTIN`)
    with a subclass of `MassBalanceModel`. Class attributes: `name`,
    `extra`, `description`, `required_variables` (canonical names),
-   `time_step` (`"1D"` or `"1h"`), `state_suffix`. Methods: `setup`,
-   `initial_state`, `load_state`, `save_state`, `check_state`, `run`.
+   `forcing_step` (`"1D"` or `"1h"`: what the model consumes),
+   `time_step` (`"1D"`, `"MS"`, `"YS"`: the step of its output; the
+   pipeline runs the model one step at a time and only for complete
+   steps), `state_suffix`. Methods: `setup`, `initial_state`,
+   `load_state`, `save_state`, `check_state`, `run`.
 3. The adapter receives the `RunConfig` (as `run_config`, its `options`
    dict is the model's free configuration), the `GlacierConfig` and the
    `GlacierPaths`; `workdir`, `calibration_dir` and `state_store` are
@@ -24,11 +27,15 @@ JSON state).
    `check_state` reports problems. `check_state` should use
    `state.checks` plus model specific ranges, and must reject NaN.
 5. `run(state, forcing, bands, t0, t1)` gets the canonical forcing in the
-   model's time step covering `[t0, t1)` (complete, no gaps; see
-   `forcing/files.py:ForcingFiles.load`) and returns a `RunResult`: new
-   state, `mb_bands` with dims `(time, band)` in kg m-2 per time step, and
-   diagnostics. `check_result` validates the shape; `smb.py` derives the
-   specific mass balance.
+   model's `forcing_step` covering `[t0, t1)` (one `time_step`, complete,
+   no gaps; see `forcing/files.py:ForcingFiles.load`) and returns a
+   `RunResult`: the new state, `mb_bands` with dims `(time, band)` in
+   kg m-2 per `time_step` (positive = gain), `components` with GlacierMIP4
+   names (`acc`, `melt`, `refreeze`, `runoff_glac`, `precip`, `temp`,
+   `snowline`, `ELA`, `AAR`; amounts positive; per band or glacier-wide),
+   for dynamic models `mass` and `area`, and scalar `diagnostics` for the
+   log. `check_result` validates shapes and names; `smb.compute_smb`
+   turns it into the smb format (area weighting over the bands).
 6. Import the model package with `optional.require(<module>,
    extra="<name>")` only inside the adapter module, never at package
    import time.

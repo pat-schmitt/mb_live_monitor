@@ -23,35 +23,54 @@
 |---|---|
 | forcing source | a provider of meteorological input (`icon_ogd`, `acinn_archive`, `era5`), configured per glacier with its own UTC schedule |
 | model | a mass balance model adapter (`oggm`, `cosipy`), installed as a pinned dependency |
-| run | one (model, forcing) combination for one glacier, key `<model>__<forcing>` |
-| state | whatever a model needs to continue the next day; stored per run and date |
+| importer | a reader of finished output produced elsewhere (`netcdf`), for runs that are only visualized here |
+| run | one (model, forcing) combination for one glacier, key `<model>__<forcing>`; `kind: computed` (model runs here) or `kind: imported` (output fetched by an importer, model and forcing are labels) |
+| state | whatever a model needs to continue the next step; stored per run and date |
 | historical / future | data up to now (extended every update) / forecast (replaced every day) |
 
 ## The daily cycle
 
 | Step | When (UTC, from `glacier.yml`) | Reads | Writes |
 |---|---|---|---|
-| 1 `update_forcing <source>` | per source schedule, e.g. 03/09/15/21 | source API or archive | `forcing/<source>/historical_climate.nc`, `future_climate.nc` (at `forecast_at`), daily aggregates |
-| 2 `run_historical <run>` | after the first forcing update of the day | state of day t-1, historical forcing | state of day t (after plausibility check) |
-| 3 `run_forecast <run>` | after 2 | state of day t, future forcing | nothing persistent |
-| 4 `compute_smb <run>` | after 2 and 3 | model output per elevation band | `runs/<run>/smb/historical_smb.nc` (extended), `future_smb.nc` (replaced) |
-| 5 `make_figures` | after 4 | smb files of all runs | figures in the configured output folder |
+| 1 `forcing update <source>` | per source schedule, e.g. 03/09/15/21 | source API | `forcing/<source>/historical_climate.nc` (extended, newest wins), `future_climate.nc` (in the `forecast_at` slot), daily aggregates |
+| 1b `forcing backfill <source>` | per backfill schedule, when `backfill_interval_days` passed | source archive | the missing days of `historical_climate.nc` |
+| 2 `run historical <run>` | in `run daily`, 30 min after the first live update | newest valid state, complete historical forcing | one state per model step, `runs/<run>/smb/historical_smb.nc` (extended) |
+| 3 `run forecast <run>` | after 2 | newest state, historical + future forcing | `runs/<run>/smb/future_smb.nc` (replaced, previous archived) |
+| 3b `run import <run>` | in `run daily`, imported runs only | the provider's output | both smb files of the run (past intervals historical, later ones future) |
+| 4 `figures`, `publish` | after 3 | smb files of all runs | figures and interactive snippets in the configured output folder (next PR) |
 
-Every step records its outcome in `status.json` (`monitoring/status.py`)
-under a key such as `forcing:icon_ogd` or `run:oggm__icon_ogd:historical`
-with one of the states `ok`, `failed`, `waiting`, `stale`.
+`mblm run daily` runs 2, 3 and 3b for every run of a glacier (`pipeline/`),
+the forcing steps run at their own times. Every step records its outcome
+in `status.json` (`monitoring/status.py`) under `forcing:<source>`,
+`forcing:<source>:backfill`, `run:<key>:historical`, `run:<key>:forecast`
+or `run:<key>:import` with one of the states `ok`, `failed`, `waiting`
+(nothing to do yet: forcing incomplete, no new step; not an error), `stale`.
+
+**Model steps.** A model declares its `time_step` (`1D` for daily models,
+`MS` for monthly ones such as PyGEM, `YS` for annual) besides the
+`forcing_step` it consumes (`1h` or `1D`). The historical run advances one
+step at a time from the newest state, only for steps whose forcing is
+complete without a gap, and saves the state at the end of every step, so
+an interrupted run resumes at the last saved step and a daily model that
+stood still for a week catches up in seven steps. The forecast run covers
+the complete steps the forecast allows (a monthly model gets no forecast
+from a five-day forecast). The first state of a run comes from
+`initial_state` at the first step boundary covered by the forcing
+(`forcing.<source>.start` if set).
 
 ## Failure handling
 
 * A failing step leaves the files it would have written untouched (all
   writes are atomic: temp file + rename; see `io/atomic.py`).
-* Forcing gaps up to a source-specific limit are filled from older runs at
-  the next update; longer gaps by `backfill` from an archive source.
+* Forcing gaps are closed by `forcing backfill` from the source's archive;
+  until then the models wait at the gap (gap policy below).
 * A model state that fails the plausibility checks is not saved; the run
   is repeated from the newest valid retained state once data is complete.
-  The last `retention.states` states are kept (`state/store.py`).
+  The last `retention.states` states are kept (`state/store.py`);
+  `mblm run historical --from-date` reruns from an older one.
 * Steps of different runs are independent; one failing run does not block
-  the others.
+  the others. Errors of the package's own classes are recorded as `failed`
+  and the next run continues; anything else is a bug and propagates.
 * The last good values stay published until a step succeeds again.
 
 ## File conventions
@@ -68,17 +87,26 @@ with one of the states `ok`, `failed`, `waiting`, `stale`.
   `ps` (Pa), `rsds`, `rlds`, `clt` (%); defined in `forcing/variables.py`.
   Model adapters convert to what their model expects (OGGM climate files:
   `temp` in degC, `prcp` in kg m-2).
-* Model output and the smb files follow the **GlacierMIP4** protocol
-  (short names `acc`, `melt`, `refreeze`, `runoff_glac`, `precip`, `temp`,
-  `area`, `mass`, `ELA`, `AAR`, `snowline`; all components positive; CF
-  `cell_methods`; time at interval start). Applied when the smb format is
-  written.
+* **The smb format** (`smb.py`) is the common output of every run,
+  computed or imported, and the only thing figures read. It follows the
+  **GlacierMIP4** protocol: `time` at interval start plus `time_bnds`
+  (start and end, so daily, monthly and annual runs share one format),
+  `smb` (glacier-wide specific balance, kg m-2 per interval, positive =
+  gain), `smb_bands` per elevation band for static-geometry runs,
+  components with GlacierMIP4 names and all positive (`acc`, `melt`,
+  `refreeze`, `runoff_glac`, `precip`; `temp` in K; `snowline`, `ELA`,
+  `AAR`), each also per band as `<name>_bands` where the model provides
+  it, `area` (m2) per interval and `mass` (kg) for dynamic runs, CF
+  `cell_methods`. Values are per unit area where GlacierMIP4 reports
+  glacier totals; multiply by `area`. `smb.validate_smb` checks every
+  dataset before it is written, including imported ones.
 * Geometry: a model either returns mass balance per static elevation band
   (the monitor weights it with the band areas) or, for a dynamic model,
   glacier-wide mass change and area directly from its own evolving
-  geometry (no weighting in the monitor). The adapter is the layer that
-  reads and converts the model's native output; the monitor only
-  specifies the result format. The dynamic mode is planned, not built.
+  geometry (no weighting in the monitor; `RunResult.mass`/`area`). The
+  adapter is the layer that reads and converts the model's native output;
+  the monitor only specifies the result format. No dynamic adapter exists
+  yet.
 * Time series files are extended with `io/netcdf.append_timeseries`: the
   newest data wins on overlap, the previous version is kept as `_old`,
   nothing is written when nothing changed.
@@ -111,13 +139,24 @@ with one of the states `ok`, `failed`, `waiting`, `stale`.
 
 ## Plugins
 
-Forcing sources and models are classes registered under a name
-(`forcing/registry.py`, `models/registry.py`, shared logic in
-`registry.py`). Built-in plugins are imported lazily on first use, so the
-package imports without any optional dependency; a missing extra is
-reported with an installation hint, a planned but unimplemented name with
-a clear message. `tests/dummies.py` contains a synthetic source and a
-degree-day model used to test the pipeline end to end offline.
+Three plugin kinds, each a class registered under a name
+(`forcing/registry.py`, `models/registry.py`, `importers/registry.py`,
+shared logic in `registry.py`): forcing sources, models and importers.
+Built-in plugins are imported lazily on first use, so the package imports
+without any optional dependency; a missing extra is reported with an
+installation hint, a planned but unimplemented name with a clear message.
+`tests/dummies.py` contains a synthetic source, a daily and a monthly
+degree-day model and an importer used to test the pipeline end to end
+offline.
+
+**Imported runs** (`kind: imported`, `source: {importer, url|path,
+options}`) exist for output that another group produces with a model we do
+not run here (GloGEM, IGM, ...). The importer fetches the provider's file,
+converts it to the smb format and the pipeline stores it like any other
+run; no forcing is needed, so a glacier may consist of imported runs only.
+The generic `netcdf` importer handles files that already are (or can be
+renamed to) the smb format; a provider with another layout gets its own
+importer (`docs/adding_an_importer.md`).
 
 ## Package map
 
@@ -128,18 +167,21 @@ mb_live_monitor/
   optional.py      descriptive errors for missing optional dependencies
   registry.py      plugin registry (lazy import of built-ins)
   io/              atomic writes, netCDF merge/append, backups, time series
+                   and step arithmetic (floor/ceil to a model step)
   forcing/         base class, canonical variables, per-source files,
                    registry, sources (one sub-package each)
-  models/          base class, registry, model adapters (one sub-package each)
+  models/          base class (RunResult), registry, adapters (one sub-package each)
+  importers/       base class, registry, the generic netcdf importer
   glacier/         elevation bands and static data
-  smb.py           specific mass balance from per-band output
+  smb.py           the smb format: build, validate, read and extend the files
   state/           retained states, plausibility checks
-  pipeline/        schedule (crontab rendering); the steps above follow
+  pipeline/        context (config -> plugins), forcing update and backfill,
+                   historical/forecast/import runs, daily orchestrator, crontab
   monitoring/      status.json, logging, health checks
-  visualization/   figures
+  visualization/   figures (next PR)
   cli.py           the `mblm` command
 scripts/cron/      cron wrapper and environment file template
 ```
 
-Not everything above exists yet; the restructure PR adds the foundations,
-the following PRs the sources, models, pipeline steps and figures.
+Not everything above exists yet; the restructure PR adds the foundations
+and the pipeline, the following PRs the sources, models and figures.

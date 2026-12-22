@@ -1,8 +1,22 @@
 # Operations
 
-> Work in progress: the `mblm forcing update|backfill` and `mblm run`
-> commands arrive with the pipeline steps; `mblm cron render` already
-> produces the crontab lines that call them.
+## The commands cron calls
+
+| Command | What it does | Status key |
+|---|---|---|
+| `mblm forcing update <glacier.yml> <source>` | fetch the newest data of a live source, extend `historical_climate.nc`, fetch the multi-day forecast in the `forecast_at` slot (or with `--forecast`), derive the daily files, report remaining gaps | `forcing:<source>` |
+| `mblm forcing backfill <glacier.yml> <source>` | close the gaps of `historical_climate.nc` from the source's archive, from `forcing.<source>.start` (or `--from`) on; skipped when `backfill_interval_days` has not passed (`--force` overrides) | `forcing:<source>:backfill` |
+| `mblm run daily <glacier.yml>` | for every run: historical run then forecast run (computed) or import (imported); `--run <key>` restricts it | `run:<key>:historical`, `run:<key>:forecast`, `run:<key>:import` |
+
+All of them take `--data-dir` (default `$MBLM_DATA_DIR`) and `--log-level`,
+print one line per outcome and exit non-zero only when a step `failed`.
+`waiting` is a normal outcome: the forcing is not complete yet, or no new
+model step is possible.
+
+The single steps are also available for hand use: `mblm run historical`
+(with `--from-date` to rerun from an older state), `mblm run forecast`,
+`mblm run import`, and `mblm smb <glacier.yml>` validates and summarizes
+the smb files of every run.
 
 ## Schedules
 
@@ -11,10 +25,14 @@
 * Each forcing source has its own `schedule` in `glacier.yml`, chosen from
   the product's update cycle (for ICON-CH1: runs at 00/06/12/18 UTC,
   available about 1.5-2 h later, so updates at 03/09/15/21 UTC).
+* The forecast is fetched in the update that belongs to the `forecast_at`
+  slot (the latest scheduled time at or before the invocation); without
+  `forecast_at` every update fetches it.
 * The daily model run (`run daily`) starts 30 minutes after the earliest
   update of a live source, or at `daily_run_at` if that is set.
 * Backfill sources get one line per scheduled time; the step itself decides
-  whether a backfill is due (`backfill_interval_days`).
+  whether a backfill is due (`backfill_interval_days`, measured from the
+  last success in `status.json`).
 
 ## The cron wrapper
 
@@ -54,15 +72,16 @@ the lines by hand.
 * Use absolute paths everywhere; do not rely on the working directory.
 * Redirect stdout and stderr to a log file (`>> file.log 2>&1`, included
   in the generated lines); the monitor additionally writes rotating logs
-  into `<glacier>/logs/`.
+  into `<glacier>/logs/mblm.log`.
 * Overlapping runs: the wrapper script takes a lock file per glacier so a
   slow run is not started twice.
 
-## Which sources and models are available
+## Which sources, models and importers are available
 
 ```bash
 mblm forcing list
 mblm models list
+mblm importers list
 ```
 
 list every known name with its status: `loaded`, `planned` (name reserved,

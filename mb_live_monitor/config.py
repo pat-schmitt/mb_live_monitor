@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -97,6 +98,9 @@ class ForcingConfig(_Strict):
     role: Literal["live", "backfill"] = "live"
     #: for backfill sources: run the backfill every N days (None = on demand)
     backfill_interval_days: int | None = Field(default=None, ge=1)
+    #: first day the historical file should cover; the backfill fills
+    #: everything missing from here on (None = only holes inside the file)
+    start: date | None = None
     #: source specific options, validated by the source itself
     options: dict[str, Any] = Field(default_factory=dict)
 
@@ -114,18 +118,70 @@ class ForcingConfig(_Strict):
         return None if value is None else _validate_time(value)
 
 
+class ImportSourceConfig(_Strict):
+    """Where an imported run gets its finished output from."""
+
+    #: name of the importer plugin (``mblm importers list``)
+    importer: str = Field(min_length=1)
+    url: str | None = None
+    path: Path | None = None
+    #: importer specific options (variable renames, ...)
+    options: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("importer")
+    @classmethod
+    def _check_importer(cls, value: str) -> str:
+        return _check_component_name(value)
+
+    @field_validator("url", "path", mode="before")
+    @classmethod
+    def _empty_is_none(cls, value: Any) -> Any:
+        return None if value == "" else value
+
+
 class RunConfig(_Strict):
-    """One (model, forcing) combination."""
+    """One run: a (model, forcing) combination computed here, or imported.
+
+    For ``kind: imported`` the model and forcing names are labels only (they
+    name the run directory and the figure legend); the output comes from
+    ``source`` and nothing is computed.
+    """
 
     model: str = Field(min_length=1)
     forcing: str = Field(min_length=1)
+    kind: Literal["computed", "imported"] = "computed"
+    #: for imported runs: where the output comes from
+    source: ImportSourceConfig | None = None
     #: model specific options, validated by the model itself
     options: dict[str, Any] = Field(default_factory=dict)
+    #: optional interpreter for this run (a different environment, e.g. a
+    #: model whose dependencies conflict with the others); default: the
+    #: interpreter running the pipeline
+    python: Path | None = None
 
     @field_validator("model", "forcing")
     @classmethod
     def _check_name(cls, value: str) -> str:
         return _check_component_name(value)
+
+    @field_validator("python", mode="before")
+    @classmethod
+    def _empty_python_is_none(cls, value: Any) -> Any:
+        return None if value == "" else value
+
+    @model_validator(mode="after")
+    def _check_kind(self) -> RunConfig:
+        if self.kind == "imported" and self.source is None:
+            raise ValueError(f"run {self.key!r} is imported but has no 'source'")
+        if self.kind == "computed" and self.source is not None:
+            raise ValueError(
+                f"run {self.key!r} has a 'source' but is not 'kind: imported'"
+            )
+        return self
+
+    @property
+    def imported(self) -> bool:
+        return self.kind == "imported"
 
     @property
     def key(self) -> str:
@@ -194,8 +250,12 @@ class GlacierConfig(_Strict):
     name: str = Field(min_length=1)
     lat: float = Field(ge=-90, le=90)
     lon: float = Field(ge=-180, le=180)
+    #: RGI 7 id of the glacier (imported output and newer models use it);
+    #: ``id`` stays the RGI 6 id used by the website
+    rgi7_id: str | None = None
     elevation_bands: ElevationBandsConfig = Field(default_factory=ElevationBandsConfig)
-    forcing: dict[str, ForcingConfig] = Field(min_length=1)
+    #: forcing sources; may be empty when every run is imported
+    forcing: dict[str, ForcingConfig] = Field(default_factory=dict)
     runs: list[RunConfig] = Field(min_length=1)
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
     #: where figures and other products are written (None = <data dir>/figures)
@@ -228,16 +288,23 @@ class GlacierConfig(_Strict):
             _check_component_name(name)
         return value
 
-    @field_validator("output_dir", "healthcheck_url", mode="before")
+    @field_validator("output_dir", "healthcheck_url", "rgi7_id", mode="before")
     @classmethod
     def _empty_is_none(cls, value: Any) -> Any:
         return None if value == "" else value
+
+    @field_validator("rgi7_id")
+    @classmethod
+    def _check_rgi7_id(cls, value: str | None) -> str | None:
+        if value is not None and not _ID_RE.match(value):
+            raise ValueError(f"rgi7_id {value!r} is not a valid identifier")
+        return value
 
     @model_validator(mode="after")
     def _check_runs(self) -> GlacierConfig:
         keys: set[str] = set()
         for run in self.runs:
-            if run.forcing not in self.forcing:
+            if not run.imported and run.forcing not in self.forcing:
                 raise ValueError(
                     f"run {run.key!r} references forcing {run.forcing!r}, which is "
                     f"not defined under 'forcing' ({', '.join(self.forcing)})"
@@ -245,13 +312,33 @@ class GlacierConfig(_Strict):
             if run.key in keys:
                 raise ValueError(f"run {run.key!r} is listed twice")
             keys.add(run.key)
-        if not self.live_forcing:
-            raise ValueError("at least one forcing source with role 'live' is required")
+        if self.computed_runs and not self.live_forcing:
+            raise ValueError(
+                "at least one forcing source with role 'live' is required "
+                "for computed runs"
+            )
         return self
 
     @property
     def run_keys(self) -> list[str]:
         return [run.key for run in self.runs]
+
+    @property
+    def computed_runs(self) -> list[RunConfig]:
+        return [run for run in self.runs if not run.imported]
+
+    @property
+    def imported_runs(self) -> list[RunConfig]:
+        return [run for run in self.runs if run.imported]
+
+    def run(self, key: str) -> RunConfig:
+        """The run with ``key`` (``<model>__<forcing>``)."""
+        for run in self.runs:
+            if run.key == key:
+                return run
+        raise ConfigError(
+            f"unknown run {key!r}; configured: {', '.join(self.run_keys)}"
+        )
 
     @property
     def live_forcing(self) -> list[str]:

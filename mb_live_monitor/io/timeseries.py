@@ -44,6 +44,51 @@ def to_index(
     return index
 
 
+Step = pd.Timedelta | pd.DateOffset
+
+
+def to_offset(step: str | Step) -> Step:
+    """A step as :class:`pandas.Timedelta` (``"1h"``, ``"1D"``) or, for
+    calendar steps (``"MS"`` months, ``"YS"`` years), as a pandas offset."""
+    if isinstance(step, (pd.Timedelta, pd.DateOffset)):
+        return step
+    try:
+        return pd.Timedelta(step)
+    except ValueError:
+        try:
+            return pd.tseries.frequencies.to_offset(step)
+        except ValueError as exc:
+            raise DataFileError(f"unknown time step {step!r}") from exc
+
+
+def add_step(when: pd.Timestamp, step: str | Step, n: int = 1) -> pd.Timestamp:
+    """``when`` plus ``n`` steps (``n`` may be negative)."""
+    return pd.Timestamp(when) + n * to_offset(step)
+
+
+def floor_step(when: pd.Timestamp, step: str | Step) -> pd.Timestamp:
+    """Start of the step interval containing ``when``."""
+    when = pd.Timestamp(when)
+    offset = to_offset(step)
+    if isinstance(offset, pd.Timedelta):
+        return when.floor(offset)
+    # calendar offsets keep the time of day on rollback: work on the date
+    return offset.rollback(when.normalize())
+
+
+def ceil_step(when: pd.Timestamp, step: str | Step) -> pd.Timestamp:
+    """``when`` if it is on a step boundary, else the next boundary."""
+    when = pd.Timestamp(when)
+    offset = to_offset(step)
+    if isinstance(offset, pd.Timedelta):
+        return when.ceil(offset)
+    day = when.normalize()
+    boundary = offset.rollforward(day)
+    if boundary == day and when != day:
+        boundary = add_step(day, offset)
+    return boundary
+
+
 def infer_step(index: pd.DatetimeIndex) -> pd.Timedelta:
     """Return the time step of a (possibly gappy) regular index.
 
