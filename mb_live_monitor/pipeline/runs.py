@@ -261,10 +261,10 @@ def run_forecast(
                 "no forecast forcing available",
                 details,
             )
-        last = to_index(forcing)[-1]
-        end = last + (
+        forcing_step = (
             pd.Timedelta("1D") if model.daily else pd.Timedelta(files.time_step)
         )
+        end = to_index(forcing)[-1] + forcing_step
         t1 = floor_step(end, model.time_step)
         if t1 <= t0:
             return _outcome(
@@ -275,6 +275,9 @@ def run_forecast(
                 f"forecast shorter than one {model.time_step} step",
                 details,
             )
+        # the model gets exactly [t0, t1): what the forecast holds beyond the
+        # last complete step would otherwise end up in a partial last step
+        forcing = forcing.sel({TIME: slice(None, t1 - forcing_step)})
         result = model.check_result(model.run(state, forcing, bands, t0, t1), bands)
         smb = compute_smb(
             result,

@@ -244,6 +244,34 @@ def test_run_historical_waits_then_runs_step_by_step(ctx):
     assert out.state == "failed" and "no stored state" in out.message
 
 
+def test_run_historical_advances_to_a_gap_and_waits_there(ctx):
+    from mb_live_monitor.tests.dummies import synthetic_hourly
+
+    def hourly(start, hours):
+        return synthetic_hourly(pd.date_range(start, periods=hours, freq="1h"))
+
+    run = ctx.config.runs[0]
+    files = ctx.files("dummy_source")
+    # day 1 is there, day 2 is missing, the live update appended days 3 and 4
+    files.update_historical(hourly("2026-06-01", 24))
+    files.update_historical(hourly("2026-06-03", 48))
+    files.write_daily()
+    out = run_historical(ctx, run, now=NOW)
+    assert out.ok, out.message
+    assert out.details["steps_run"] == 1 and out.details["state_at"] == "2026-06-02"
+    # the state now lies in the hole: wait for the backfill, do not fail
+    out = run_historical(ctx, run, now=NOW)
+    assert out.state == "waiting" and "without a gap" in out.message
+    assert _step_state(ctx, "run:dummy_model__dummy_source:historical") == "waiting"
+    # the hole is closed: the run continues to the end of the data
+    files.update_historical(hourly("2026-06-02", 24))
+    files.write_daily()
+    out = run_historical(ctx, run, now=NOW)
+    assert out.ok and out.details["steps_run"] == 3
+    assert out.details["state_at"] == "2026-06-05"
+    assert ctx.smb_files(run).load().time.size == 4
+
+
 def test_run_historical_rejects_implausible_state(ctx, monkeypatch):
     run = ctx.config.runs[0]
     update_forcing(ctx, "dummy_source", now=NOW)
@@ -275,6 +303,35 @@ def test_run_forecast(ctx):
     # without a forecast file: waiting
     ctx.files("dummy_source").future.unlink()
     assert run_forecast(ctx, run).state == "waiting"
+
+
+def test_hourly_model_gets_exactly_the_step_window(tmp_path):
+    data = _config(
+        tmp_path, runs=[{"model": "dummy_hourly", "forcing": "dummy_source"}]
+    )
+    config = GlacierConfig.from_dict(data)
+    paths = GlacierPaths(tmp_path, config.id)
+    paths.ensure(config)
+    ElevationBands([2900, 3000], [5e5, 5e5], 100.0).save(paths.elevation_bands_file)
+    ctx = GlacierContext(config, paths)
+    run = config.runs[0]
+    update_forcing(ctx, "dummy_source", now=NOW.replace(hour=3), forecast=True)
+    backfill(ctx, "dummy_source", now=NOW)
+    out = run_historical(ctx, run, now=NOW)
+    assert out.ok and out.details["steps_run"] == 9
+    hist = ctx.smb_files(run).load()
+    assert hist.time.size == 9
+    # state at 06-10; analysis to 06-10T12, forecast to 06-15T12: 5 full
+    # days, the half day 06-15 must not become a sixth (partial) step
+    out = run_forecast(ctx, run)
+    assert out.ok, out.message
+    assert out.details["steps"] == 5 and out.details["end"] == "2026-06-15 00:00"
+    future = ctx.smb_files(run).load("future")
+    assert future.time.size == 5
+    assert future.time_bnds.values[-1, 1] == np.datetime64("2026-06-15")
+    # the synthetic forcing repeats daily: every full day has the same balance
+    np.testing.assert_allclose(future["smb"].values, future["smb"].values[0])
+    np.testing.assert_allclose(future["smb"].values[0], hist["smb"].values[-1])
 
 
 def test_monthly_model(tmp_path):
