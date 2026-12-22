@@ -7,6 +7,8 @@
 *.tif
 *.log
 .ruff_cache/
+# exception: the small test fixtures (a few kB each) next to the tests
+!mb_live_monitor/tests/data/*.nc
 
 # IDE project files (whole folders; the template below only excludes parts)
 .idea/

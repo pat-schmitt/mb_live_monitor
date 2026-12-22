@@ -78,6 +78,11 @@ def test_minimal_config_defaults(minimal_config):
             lambda c: c.__setitem__("elevation_bands", {"band_height": -5}),
             "band_height",
         ),
+        (lambda c: c.__setitem__("daily_run_at", "4:00"), "HH:MM"),
+        (
+            lambda c: c["forcing"]["src"].__setitem__("role", "backfill"),
+            "role 'live'",
+        ),
     ],
 )
 def test_invalid_configs_raise_config_error(minimal_config, mutate, message):

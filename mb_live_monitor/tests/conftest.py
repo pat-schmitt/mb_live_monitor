@@ -8,11 +8,18 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = REPO_ROOT / "examples" / "glaciers"
+#: small real-data fixtures (a few kB each; see the README in that folder)
+DATA = Path(__file__).resolve().parent / "data"
 
 
 @pytest.fixture
 def example_config_path() -> Path:
     return EXAMPLES / "hintereisferner.yml"
+
+
+@pytest.fixture
+def data_dir() -> Path:
+    return DATA
 
 
 @pytest.fixture

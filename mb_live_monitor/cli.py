@@ -1,8 +1,9 @@
 """Command line interface ``mblm``.
 
-Only the configuration related commands exist so far; the pipeline commands
-(``forcing``, ``run``, ``smb``, ``figures``, ``status``, ``restart``,
-``cron``) are added together with the corresponding sub-packages.
+Available: ``config``, ``status``, ``cron render``, ``forcing list`` and
+``models list``. The pipeline commands (``forcing update|backfill``,
+``run daily|historical|forecast``, ``smb``, ``figures``, ``restart``) are
+added together with the pipeline steps.
 """
 
 from __future__ import annotations
@@ -11,12 +12,18 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from . import __version__
 from .config import GlacierConfig
 from .exceptions import MBLMError
 from .monitoring.status import load_status, problems, summary
-from .paths import GlacierPaths
+from .paths import GlacierPaths, resolve_data_dir
+
+#: wrapper script shipped with the repository (used when installed editable)
+DEFAULT_WRAPPER = (
+    Path(__file__).resolve().parents[1] / "scripts" / "cron" / "mblm_run.sh"
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -44,6 +51,26 @@ def _build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="print status.json of a glacier")
     status.add_argument("path", help="path to glacier.yml")
     status.add_argument("--data-dir", help="data directory (default: $MBLM_DATA_DIR)")
+
+    cron = sub.add_parser("cron", help="crontab generation")
+    cron_sub = cron.add_subparsers(dest="subcommand", required=True)
+    render = cron_sub.add_parser(
+        "render", help="print crontab lines for one or more glacier.yml files"
+    )
+    render.add_argument("paths", nargs="+", help="glacier.yml files")
+    render.add_argument("--data-dir", help="data directory (default: $MBLM_DATA_DIR)")
+    render.add_argument(
+        "--wrapper",
+        help="path of mblm_run.sh (default: scripts/cron/mblm_run.sh of the checkout)",
+    )
+
+    forcing = sub.add_parser("forcing", help="forcing sources")
+    forcing_sub = forcing.add_subparsers(dest="subcommand", required=True)
+    forcing_sub.add_parser("list", help="list known forcing sources and their status")
+
+    models = sub.add_parser("models", help="mass balance models")
+    models_sub = models.add_subparsers(dest="subcommand", required=True)
+    models_sub.add_parser("list", help="list known models and their status")
 
     return parser
 
@@ -86,11 +113,56 @@ def _cmd_config_paths(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_cron_render(args: argparse.Namespace) -> int:
+    from .pipeline.schedule import render_crontab
+
+    data_dir = resolve_data_dir(args.data_dir)
+    wrapper = Path(args.wrapper) if args.wrapper else DEFAULT_WRAPPER
+    if not wrapper.is_file():
+        raise MBLMError(
+            f"cron wrapper {wrapper} not found; pass --wrapper with the location of "
+            "scripts/cron/mblm_run.sh"
+        )
+    entries = [(GlacierConfig.from_yaml(p), Path(p)) for p in args.paths]
+    print(render_crontab(entries, wrapper=wrapper, data_dir=data_dir), end="")
+    return 0
+
+
+def _print_plugins(registry) -> int:
+    width = max(len(name) for name, _ in registry.describe()) if registry.names() else 0
+    for name, status in registry.describe():
+        line = f"{name:<{width}}  {status}"
+        if status == "loaded":
+            cls = registry.get(name)
+            extra = getattr(cls, "extra", None)
+            description = getattr(cls, "description", "")
+            line += f"  [{extra or 'base'}]"
+            if description:
+                line += f"  {description}"
+        print(line)
+    return 0
+
+
+def _cmd_forcing_list(args: argparse.Namespace) -> int:
+    from .forcing.registry import registry
+
+    return _print_plugins(registry)
+
+
+def _cmd_models_list(args: argparse.Namespace) -> int:
+    from .models.registry import registry
+
+    return _print_plugins(registry)
+
+
 _COMMANDS = {
     ("config", "validate"): _cmd_config_validate,
     ("config", "show"): _cmd_config_show,
     ("config", "paths"): _cmd_config_paths,
     ("status", None): _cmd_status,
+    ("cron", "render"): _cmd_cron_render,
+    ("forcing", "list"): _cmd_forcing_list,
+    ("models", "list"): _cmd_models_list,
 }
 
 

@@ -20,12 +20,12 @@ from mb_live_monitor.io.timeseries import (
 
 def hourly(start="2026-01-01", hours=72, drop=()):
     time = pd.date_range(start, periods=hours, freq="h")
-    temp = np.arange(hours, dtype="float32")
-    prcp = np.ones(hours, dtype="float32")
+    tas = np.arange(hours, dtype="float32")
+    pr = np.ones(hours, dtype="float32")
     ds = xr.Dataset(
         {
-            "temp": ("time", temp, {"units": "degC"}),
-            "prcp": ("time", prcp, {"units": "kg m-2"}),
+            "tas": ("time", tas, {"units": "K"}),
+            "pr": ("time", pr, {"units": "kg m-2"}),
             "other": ("time", np.full(hours, 2.0)),
         },
         coords={"time": time},
@@ -78,12 +78,12 @@ def test_to_daily_aggregates_and_labels_at_day_start():
     daily = to_daily(ds)
     assert list(daily.time.values) == list(pd.to_datetime(["2026-01-01", "2026-01-02"]))
     np.testing.assert_allclose(
-        daily["temp"].values, [11.5, 35.5]
+        daily["tas"].values, [11.5, 35.5]
     )  # mean of 0..23, 24..47
-    np.testing.assert_allclose(daily["prcp"].values, [24.0, 24.0])  # sum
+    np.testing.assert_allclose(daily["pr"].values, [24.0, 24.0])  # sum
     np.testing.assert_allclose(daily["other"].values, [2.0, 2.0])  # default mean
-    assert daily["temp"].attrs["units"] == "degC"
-    assert "mean" in daily["temp"].attrs["cell_methods"]
+    assert daily["tas"].attrs["units"] == "K"
+    assert "mean" in daily["tas"].attrs["cell_methods"]
     assert daily.attrs["source"] == "test"
 
 
@@ -92,7 +92,7 @@ def test_to_daily_drops_incomplete_days_by_default():
     assert daily_days(to_daily(ds)) == ["2026-01-01", "2026-01-02"]
     partial = to_daily(ds, complete_days_only=False)
     assert daily_days(partial) == ["2026-01-01", "2026-01-02", "2026-01-03"]
-    assert float(partial["prcp"].values[-1]) == 2.0
+    assert float(partial["pr"].values[-1]) == 2.0
 
     gappy = hourly(hours=72, drop=[30])  # one hour missing on day 2
     assert daily_days(to_daily(gappy)) == ["2026-01-01", "2026-01-03"]
@@ -100,13 +100,37 @@ def test_to_daily_drops_incomplete_days_by_default():
 
 def test_to_daily_custom_method_and_errors():
     ds = hourly(hours=24)
-    daily = to_daily(ds, how={"temp": "max"})
-    assert float(daily["temp"].values[0]) == 23.0
+    daily = to_daily(ds, how={"tas": "max"})
+    assert float(daily["tas"].values[0]) == 23.0
     with pytest.raises(ValueError, match="unknown aggregation"):
-        to_daily(ds, how={"temp": "median_of_doom"})
+        to_daily(ds, how={"tas": "median_of_doom"})
     odd = ds.isel(time=slice(None, None, 7))  # 7 h step does not divide a day
     with pytest.raises(DataFileError, match="divide a day"):
         to_daily(odd)
+
+
+def test_to_daily_all_canonical_variables():
+    """Every canonical variable aggregates as forcing/variables.py says."""
+    from mb_live_monitor.forcing import variables as canon
+
+    time = pd.date_range("2026-07-01", periods=48, freq="h")
+    base = np.arange(48, dtype="float64")
+    ds = xr.Dataset(
+        {name: ("time", base + i) for i, name in enumerate(canon.CANONICAL)},
+        coords={"time": time},
+    )
+    daily = to_daily(ds, how=canon.daily_aggregation())
+    assert daily.time.size == 2
+    for i, (name, var) in enumerate(canon.CANONICAL.items()):
+        first_day = base[:24] + i
+        expected = first_day.sum() if var.daily == "sum" else first_day.mean()
+        assert float(daily[name].values[0]) == pytest.approx(expected), name
+        assert (
+            daily[name].attrs["cell_methods"] == f"time: {var.daily} (interval: 1 day)"
+        )
+    # amounts are summed, everything else (states, fluxes, fractions) averaged
+    assert {n for n, v in canon.CANONICAL.items() if v.daily == "sum"} == {"pr", "prsn"}
+    assert canon.daily_aggregation(["tas", "pr"]) == {"tas": "mean", "pr": "sum"}
 
 
 def daily_days(ds):

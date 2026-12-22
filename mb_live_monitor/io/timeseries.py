@@ -20,8 +20,9 @@ from ..exceptions import DataFileError
 
 TIME = "time"
 
-#: how to aggregate the canonical variables from hourly to daily
-DEFAULT_AGGREGATION: dict[str, str] = {"temp": "mean", "prcp": "sum"}
+#: how to aggregate the accumulated canonical variables from hourly to daily
+#: (everything else defaults to the mean; see forcing/variables.py)
+DEFAULT_AGGREGATION: dict[str, str] = {"pr": "sum", "prsn": "sum"}
 
 
 def utc_now() -> pd.Timestamp:

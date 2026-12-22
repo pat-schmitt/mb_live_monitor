@@ -47,6 +47,9 @@ Repository = "https://github.com/pat-schmitt/mb_live_monitor"
 [tool.setuptools.packages.find]
 include = ["mb_live_monitor*"]
 
+[tool.setuptools.package-data]
+"mb_live_monitor.tests" = ["data/*.nc", "data/*.csv", "data/README.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["mb_live_monitor/tests"]
 markers = [

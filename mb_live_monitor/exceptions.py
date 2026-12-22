@@ -36,3 +36,7 @@ class ModelError(MBLMError):
 
 class StateError(MBLMError):
     """A model state is missing, unreadable or implausible."""
+
+
+class PluginError(MBLMError):
+    """A forcing source or model is unknown, not implemented or misregistered."""

@@ -81,3 +81,43 @@ def test_status(example_config_path, tmp_path, capsys, monkeypatch):
     assert main(args) == 1
     out = capsys.readouterr().out
     assert "forcing:icon_ogd" in out and "failed" in out and "boom" in out
+
+
+def test_cron_render(example_config_path, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("MBLM_OUTPUT_DIR", raising=False)
+    monkeypatch.delenv("MBLM_HEALTHCHECK_URL", raising=False)
+    wrapper = tmp_path / "mblm_run.sh"
+    wrapper.write_text("#!/bin/sh\n")
+    args = [
+        "cron",
+        "render",
+        str(example_config_path),
+        "--data-dir",
+        str(tmp_path),
+        "--wrapper",
+        str(wrapper),
+    ]
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("CRON_TZ=UTC\n")
+    assert (
+        f"{wrapper} RGI60-11.00897 forcing update {example_config_path} icon_ogd" in out
+    )
+    assert "run daily" in out
+
+    missing = args[:-1] + [str(tmp_path / "nope.sh")]
+    assert main(missing) == 1
+    assert "wrapper" in capsys.readouterr().err
+
+
+def test_forcing_and_models_list(capsys):
+    import mb_live_monitor.tests.dummies  # noqa: F401  (registers the dummies)
+
+    assert main(["forcing", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "dummy_source" in out and "loaded" in out
+    assert "era5" in out and "planned" in out
+
+    assert main(["models", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "dummy_model" in out and "oggm" in out and "cosipy" in out

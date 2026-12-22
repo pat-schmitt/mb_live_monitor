@@ -202,6 +202,14 @@ class GlacierConfig(_Strict):
     output_dir: Path | None = None
     #: optional health check ping URL; keep it in an environment variable
     healthcheck_url: str | None = None
+    #: UTC time of the daily model run; default: 30 min after the first
+    #: update of a live forcing source (see :attr:`daily_run_time`)
+    daily_run_at: str | None = None
+
+    @field_validator("daily_run_at")
+    @classmethod
+    def _check_daily_run_at(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_time(value)
 
     @field_validator("id")
     @classmethod
@@ -237,6 +245,8 @@ class GlacierConfig(_Strict):
             if run.key in keys:
                 raise ValueError(f"run {run.key!r} is listed twice")
             keys.add(run.key)
+        if not self.live_forcing:
+            raise ValueError("at least one forcing source with role 'live' is required")
         return self
 
     @property
@@ -247,6 +257,24 @@ class GlacierConfig(_Strict):
     def live_forcing(self) -> list[str]:
         """Names of the forcing sources with role ``live``."""
         return [n for n, f in self.forcing.items() if f.role == "live"]
+
+    @property
+    def daily_run_time(self) -> str:
+        """UTC time (``HH:MM``) of the daily model run.
+
+        ``daily_run_at`` if set, otherwise 30 minutes after the earliest
+        scheduled update of a live forcing source (``04:00`` if none has a
+        schedule).
+        """
+        if self.daily_run_at is not None:
+            return self.daily_run_at
+        times = sorted(t for n in self.live_forcing for t in self.forcing[n].schedule)
+        if not times:
+            return "04:00"
+        hour, minute = (int(x) for x in times[0].split(":"))
+        minute += 30
+        hour = (hour + minute // 60) % 24
+        return f"{hour:02d}:{minute % 60:02d}"
 
     # ------------------------------------------------------------------ loading
 

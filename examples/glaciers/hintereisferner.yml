@@ -30,5 +30,7 @@ retention:
   states: 5                 # keep the model states of the last 5 days
   forecasts: 5              # keep the last 5 forecast files
 
+# daily_run_at: "03:30"     # UTC; default: 30 min after the first live update
+
 output_dir: ${MBLM_OUTPUT_DIR:-}            # empty: <data_dir>/<id>/figures
 healthcheck_url: ${MBLM_HEALTHCHECK_URL:-}  # empty: no health check pings

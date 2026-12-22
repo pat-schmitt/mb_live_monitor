@@ -27,6 +27,9 @@ mamba env update -n mb_live_monitor -f environment/model-oggm.yml
 
 mblm config validate examples/glaciers/hintereisferner.yml
 mblm config paths examples/glaciers/hintereisferner.yml --data-dir /path/to/data
+mblm forcing list            # which forcing sources this installation provides
+mblm models list             # which models
+mblm cron render examples/glaciers/hintereisferner.yml --data-dir /path/to/data
 ```
 
 ## Documentation
