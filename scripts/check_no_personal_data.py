@@ -43,7 +43,14 @@ ALLOWLIST: dict[str, str] = {
     ),
 }
 
-SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "_build",  # local Sphinx output
+}
 TEXT_SUFFIXES = {
     ".py",
     ".md",

@@ -37,6 +37,7 @@ Add each option with `mamba env update -n mb_live_monitor -f <file>`.
 | `oggm` | model | `environment/model-oggm.yml` | pinned to OGGM commit `d2d4170` (2026-08-11), see `docs/models/oggm.md` |
 | `cosipy` | model | `environment/model-cosipy.yml` | placeholder, pin to be decided |
 | `viz` | figures | `environment/viz.yml` | Plotly for the interactive HTML/JSON figures; the PNG figures need only the base |
+| `docs` | development | `environment/docs.yml` | Sphinx, only for building the documentation site locally (section 6) |
 
 Example for a glacier run with OGGM on ICON data:
 
@@ -75,3 +76,24 @@ pytest -m network           # tests that need internet access
 A separate repository will build an image from the same `environment/`
 files and publish it, so CI and servers can use it instead of creating the
 environment every time. Until then CI creates the environment with a cache.
+
+## 6. Documentation site
+
+The pages in `docs/` are published at
+<https://pat-schmitt.github.io/mb_live_monitor/> together with an API
+reference generated from the docstrings. The workflow
+`.github/workflows/docs.yml` builds the site with Sphinx on every push and
+pull request and deploys it from `main`; nothing is built or committed by
+hand. Warnings fail the build, so check locally before merging:
+
+```bash
+mamba env update -n mb_live_monitor -f environment/docs.yml
+sphinx-build -W --keep-going -b html docs docs/_build/html
+```
+
+and open `docs/_build/html/index.html`. The pages are plain Markdown
+(MyST), so they read the same on GitHub. A new page goes into one of the
+`toctree` blocks in `docs/index.md`; a new module shows up in the API
+reference once it is listed in `docs/api/index.md`. Notebooks (`.ipynb`
+next to the pages) are rendered with their stored outputs and never
+executed by the build, so commit them executed.

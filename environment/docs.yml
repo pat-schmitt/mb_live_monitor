@@ -1,0 +1,17 @@
+# Documentation build (Sphinx). Needed only to build the docs site locally;
+# the published site is built by .github/workflows/docs.yml on every push to
+# main.
+#
+#   mamba env update -n mb_live_monitor -f environment/docs.yml
+#   sphinx-build -W --keep-going -b html docs docs/_build/html
+#
+# Matching extra in pyproject.toml: [docs]
+name: mb_live_monitor
+channels:
+  - conda-forge
+dependencies:
+  - sphinx>=8
+  - myst-nb
+  - pydata-sphinx-theme
+  - sphinx-copybutton
+  - sphinx-design

@@ -44,6 +44,10 @@ mblm status           hef.yml --data-dir /path/to/data
 
 ## Documentation
 
+The pages below are also published at
+<https://pat-schmitt.github.io/mb_live_monitor/> (rebuilt on every push to
+`main`), together with the API reference generated from the docstrings.
+
 | Page | Content |
 |---|---|
 | [docs/installation.md](docs/installation.md) | mamba environment, choosing forcing sources and models, pinned versions |
