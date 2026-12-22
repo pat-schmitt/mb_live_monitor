@@ -172,7 +172,10 @@ def build_smb_dataset(
     attrs : mapping, optional
         Global attributes to add.
 
-    Raises :class:`DataFileError` for inconsistent input.
+    Raises
+    ------
+    DataFileError
+        For inconsistent input.
     """
     index = to_index(time)
     n = len(index)

@@ -39,6 +39,14 @@ viz = ["plotly>=5"]
 # development
 test = ["pytest", "pytest-cov"]
 dev = ["ruff"]
+# documentation site (environment/docs.yml, .github/workflows/docs.yml)
+docs = [
+    "sphinx>=8",
+    "myst-nb",
+    "pydata-sphinx-theme",
+    "sphinx-copybutton",
+    "sphinx-design",
+]
 
 [project.scripts]
 mblm = "mb_live_monitor.cli:main"
