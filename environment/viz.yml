@@ -1,0 +1,12 @@
+# Interactive figures: Plotly for the standalone HTML pages, figure JSON and
+# the embeddable snippets of the website. The PNG figures (matplotlib) are
+# part of the base environment and do not need this file.
+#
+#   mamba env update -n mb_live_monitor -f environment/viz.yml
+#
+# Matching extra in pyproject.toml: [viz]
+name: mb_live_monitor
+channels:
+  - conda-forge
+dependencies:
+  - plotly>=5

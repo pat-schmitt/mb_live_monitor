@@ -34,6 +34,8 @@ oggm = [
     "oggm @ git+https://github.com/OGGM/oggm.git@d2d4170168f2c2993353f809713032524dca8084",
 ]
 cosipy = []                       # pin pending
+# interactive figures (standalone HTML for the website)
+viz = ["plotly>=5"]
 # development
 test = ["pytest", "pytest-cov"]
 dev = ["ruff"]

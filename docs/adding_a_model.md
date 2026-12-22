@@ -46,3 +46,8 @@ JSON state).
 8. Tests: offline tests using a tiny fake of the model where possible;
    tests that need the real model are skipped when its extra is missing
    (`pytest.importorskip`).
+9. A model whose dependencies cannot share an environment with the others
+   needs no special code: the run gets its own `python` in `glacier.yml`
+   and the orchestrator executes its steps there (`operations.md`). An
+   adapter maintained outside this repository is registered the same way
+   and loaded via `MBLM_PLUGINS`.

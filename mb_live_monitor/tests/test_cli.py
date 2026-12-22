@@ -110,6 +110,15 @@ def test_cron_render(example_config_path, tmp_path, capsys, monkeypatch):
     assert "wrapper" in capsys.readouterr().err
 
 
+def test_external_plugins_env(monkeypatch, capsys):
+    monkeypatch.setenv("MBLM_PLUGINS", "mb_live_monitor.tests.dummies, ")
+    assert main(["models", "list"]) == 0
+    assert "dummy_model" in capsys.readouterr().out
+    monkeypatch.setenv("MBLM_PLUGINS", "no_such_module_xyz")
+    assert main(["models", "list"]) == 1
+    assert "MBLM_PLUGINS" in capsys.readouterr().err
+
+
 def test_forcing_and_models_list(capsys):
     import mb_live_monitor.tests.dummies  # noqa: F401  (registers the dummies)
 

@@ -12,6 +12,20 @@ EXAMPLES = REPO_ROOT / "examples" / "glaciers"
 DATA = Path(__file__).resolve().parent / "data"
 
 
+@pytest.fixture(autouse=True)
+def _reset_package_logger():
+    """Drop handlers the CLI attached during a test (they point at the
+    captured streams of that test, which pytest closes afterwards)."""
+    yield
+    import logging
+
+    logger = logging.getLogger("mb_live_monitor")
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
+    logger.propagate = True
+
+
 @pytest.fixture
 def example_config_path() -> Path:
     return EXAMPLES / "hintereisferner.yml"

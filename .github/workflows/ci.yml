@@ -40,6 +40,7 @@ jobs:
           environment-file: environment/base.yml
           create-args: python=${{ matrix.python-version }}
           cache-environment: true
+      - run: micromamba env update -n mb_live_monitor -f environment/viz.yml
       - run: pip install -e . --no-deps
       - run: pytest --cov=mb_live_monitor --cov-report=term-missing
 

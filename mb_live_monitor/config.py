@@ -243,6 +243,18 @@ class RetentionConfig(_Strict):
     forecasts: int = Field(default=5, ge=0)
 
 
+class FiguresConfig(_Strict):
+    """Settings of the figures (``visualization/``)."""
+
+    #: month in which the hydrological year starts (10 = October; 1 = calendar)
+    hydro_year_start_month: int = Field(default=10, ge=1, le=12)
+    #: length of the "recent" figure in days
+    recent_days: int = Field(default=90, ge=1)
+    #: ``cdn``: HTML pages load plotly.js from the CDN (small files);
+    #: ``inline``: the library is embedded (works offline, several MB)
+    plotlyjs: Literal["cdn", "inline"] = "cdn"
+
+
 class GlacierConfig(_Strict):
     """Complete configuration of one glacier."""
 
@@ -258,7 +270,9 @@ class GlacierConfig(_Strict):
     forcing: dict[str, ForcingConfig] = Field(default_factory=dict)
     runs: list[RunConfig] = Field(min_length=1)
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
-    #: where figures and other products are written (None = <data dir>/figures)
+    figures: FiguresConfig = Field(default_factory=FiguresConfig)
+    #: where the figures are published (copied atomically after every
+    #: daily run), e.g. a web folder; None = they stay in <data dir>/figures
     output_dir: Path | None = None
     #: optional health check ping URL; keep it in an environment variable
     healthcheck_url: str | None = None

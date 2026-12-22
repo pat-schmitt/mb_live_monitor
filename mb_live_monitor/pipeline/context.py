@@ -30,13 +30,22 @@ logger = logging.getLogger(__name__)
 class GlacierContext:
     """Configuration, paths and plugin instances of one glacier."""
 
-    def __init__(self, config: GlacierConfig, paths: GlacierPaths) -> None:
+    def __init__(
+        self,
+        config: GlacierConfig,
+        paths: GlacierPaths,
+        *,
+        config_path: str | Path | None = None,
+    ) -> None:
         if config.id != paths.glacier_id:
             raise ConfigError(
                 f"config id {config.id!r} does not match paths for {paths.glacier_id!r}"
             )
         self.config = config
         self.paths = paths
+        #: the glacier.yml this context was built from (needed to run steps
+        #: in another interpreter); None when built from a dict
+        self.config_path = Path(config_path) if config_path is not None else None
         self._sources: dict[str, ForcingSource] = {}
         self._models: dict[str, MassBalanceModel] = {}
         self._importers: dict[str, ResultImporter] = {}
@@ -49,7 +58,7 @@ class GlacierContext:
         config = GlacierConfig.from_yaml(config_path)
         paths = GlacierPaths.for_config(config, data_dir)
         paths.ensure(config)
-        return cls(config, paths)
+        return cls(config, paths, config_path=config_path)
 
     @property
     def glacier_id(self) -> str:

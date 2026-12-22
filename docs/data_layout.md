@@ -27,7 +27,8 @@ prints it for a configuration.
 │       ├── historical_smb_old.nc    previous version
 │       ├── future_smb.nc            replaced with every forecast run
 │       └── archive/                 dated copies of future_smb.nc, last N kept
-├── figures/                         default output folder (override with output_dir)
+├── figures/                         <id>_cumulative.png/.html/.json, <id>_recent.*, <id>_smb.csv (visualization.md);
+│                                    published to output_dir after every daily run
 ├── logs/
 │   └── mblm.log                     rotating log of all steps (plus cron.log from the crontab lines)
 └── status.json                      health of every step; `mblm status`

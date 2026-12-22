@@ -380,16 +380,27 @@ def test_run_daily_and_cli(tmp_path, capsys, monkeypatch):
     ctx = GlacierContext(config, paths)
     result = run_daily(ctx, now=NOW)
     assert result.ok, result.summary()
-    assert [(o.run, o.step, o.state) for o in result.outcomes] == [
-        ("dummy_model__dummy_source", "historical", "ok"),
-        ("dummy_model__dummy_source", "forecast", "ok"),
-        ("glogem__era5", "import", "ok"),
+    assert [(o.label, o.state) for o in result.outcomes] == [
+        ("dummy_model__dummy_source historical", "ok"),
+        ("dummy_model__dummy_source forecast", "ok"),
+        ("glogem__era5 import", "ok"),
+        ("figures", "ok"),
+    ]  # no output_dir: publish skipped and not listed
+    figures = sorted(p.name for p in paths.default_output_dir.iterdir())
+    assert "TEST-01_cumulative.png" in figures and "TEST-01_recent.png" in figures
+    assert "TEST-01_smb.csv" in figures and "TEST-01_cumulative.html" in figures
+    assert _step_state(ctx, "figures") == "ok"
+    assert ctx.status()["steps"]["figures"]["details"]["runs"] == [
+        "dummy_model__dummy_source",
+        "glogem__era5",
     ]
+    assert "publish" not in ctx.status()["steps"]
 
     assert main(["run", "daily", *args]) == 0
     out = capsys.readouterr().out
     assert "dummy_model__dummy_source historical: waiting" in out
     assert "glogem__era5 import: ok" in out
+    assert "figures: ok" in out
     assert main(["smb", *args]) == 0
     out = capsys.readouterr().out
     assert "dummy_model__dummy_source historical: 9 step(s)" in out
@@ -399,8 +410,37 @@ def test_run_daily_and_cli(tmp_path, capsys, monkeypatch):
     assert main(["run", "historical", *args, "--run", "dummy_model__dummy_source"]) == 0
     assert main(["run", "forecast", *args]) == 0
     assert main(["run", "import", *args]) == 0
+    assert main(["figures", *args, "--no-publish"]) == 0
     capsys.readouterr()
     assert (paths.logs_dir / "mblm.log").exists()
+
+    # publishing into an output_dir: atomic copies, previous version kept
+    www = tmp_path / "www"
+    ctx.config.output_dir = www
+    from mb_live_monitor.pipeline.figures import publish
+
+    out = publish(ctx)
+    assert (
+        out.ok and out.details["files"] >= 7 and out.details["output_dir"] == str(www)
+    )
+    assert (www / "TEST-01_cumulative.png").exists()
+    assert not (www / "TEST-01_cumulative_old.png").exists()
+    assert publish(ctx).ok
+    assert (www / "TEST-01_cumulative_old.png").exists()
+    assert _step_state(ctx, "publish") == "ok"
+    published = sorted(p.name for p in www.iterdir() if "_old" not in p.name)
+    assert published == sorted(
+        p.name for p in paths.default_output_dir.iterdir() if "_old" not in p.name
+    )
+    # the daily run now lists publish as well
+    result = run_daily(ctx, now=NOW, runs=["glogem__era5"])
+    assert [o.label for o in result.outcomes] == [
+        "glogem__era5 import",
+        "figures",
+        "publish",
+    ]
+    # the figures directory holds no _old copies; the publish step keeps them
+    assert not any("_old" in p.name for p in paths.default_output_dir.iterdir())
 
     # a failing run does not stop the others
     monkeypatch.setattr(
@@ -432,3 +472,61 @@ def test_smb_attrs_include_rgi7(ctx):
     attrs = ctx.smb_attrs(ctx.config.runs[0])
     assert attrs["rgi7_id"] == "RGI2000-v7.0-G-11-00897" and attrs["kind"] == "computed"
     assert isinstance(xr.Dataset(attrs=attrs).attrs["run"], str)
+
+
+# ------------------------------------------------- other interpreter
+
+
+def test_subprocess_runs(tmp_path, monkeypatch):
+    import sys
+
+    from mb_live_monitor.pipeline.daily import needs_subprocess, run_step_in_subprocess
+
+    data = _config(tmp_path)
+    data["runs"][0]["python"] = sys.executable
+    config = GlacierConfig.from_dict(data)
+    run = config.runs[0]
+    assert not needs_subprocess(run)  # same interpreter: in-process
+    assert needs_subprocess(run.model_copy(update={"python": "/opt/other/python"}))
+    paths = GlacierPaths(tmp_path, config.id)
+    paths.ensure(config)
+    ElevationBands([2900, 3000], [5e5, 5e5], 100.0).save(paths.elevation_bands_file)
+    import yaml
+
+    cfg_path = tmp_path / "glacier.yml"
+    cfg_path.write_text(yaml.safe_dump(data))
+
+    # without a config path the subprocess route cannot work
+    from mb_live_monitor.exceptions import ConfigError
+
+    with pytest.raises(ConfigError, match="glacier.yml path"):
+        run_step_in_subprocess(GlacierContext(config, paths), run, "historical")
+
+    ctx = GlacierContext.load(cfg_path, tmp_path)
+    update_forcing(ctx, "dummy_source", now=NOW.replace(hour=3))
+    backfill(ctx, "dummy_source", now=NOW)
+    # the subprocess must register the dummies itself: MBLM_PLUGINS does that
+    monkeypatch.setenv("MBLM_PLUGINS", "mb_live_monitor.tests.dummies")
+    result = run_daily(ctx, force_subprocess=True, figures=False)
+    assert [(o.label, o.state) for o in result.outcomes] == [
+        ("dummy_model__dummy_source historical", "ok"),
+        ("dummy_model__dummy_source forecast", "ok"),
+    ], result.summary()
+    assert result.outcomes[0].details["steps_run"] == 9
+    assert ctx.smb_files(run).load().time.size == 9
+
+    # a crashing interpreter is reported as failed and recorded
+    broken = run.model_copy(update={"python": tmp_path / "no_such_python"})
+    out = run_step_in_subprocess(ctx, broken, "forecast")
+    assert out.state == "failed" and "cannot start interpreter" in out.message
+    assert _step_state(ctx, "run:dummy_model__dummy_source:forecast") == "failed"
+    # an interpreter that exits without recording the step
+    (tmp_path / "fake_python").write_text("#!/bin/sh\necho boom >&2\nexit 3\n")
+    (tmp_path / "fake_python").chmod(0o755)
+    fake = run.model_copy(update={"python": tmp_path / "fake_python"})
+    out = run_step_in_subprocess(ctx, fake, "forecast")
+    assert (
+        out.state == "failed"
+        and "exited with 3" in out.message
+        and "boom" in out.message
+    )

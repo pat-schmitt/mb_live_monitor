@@ -36,6 +36,7 @@ Add each option with `mamba env update -n mb_live_monitor -f <file>`.
 | `era5` | forcing | `environment/forcing-era5.yml` | placeholder, decided in the ERA5 PR |
 | `oggm` | model | `environment/model-oggm.yml` | pinned to OGGM commit `d2d4170` (2026-08-11), see `docs/models/oggm.md` |
 | `cosipy` | model | `environment/model-cosipy.yml` | placeholder, pin to be decided |
+| `viz` | figures | `environment/viz.yml` | Plotly for the interactive HTML/JSON figures; the PNG figures need only the base |
 
 Example for a glacier run with OGGM on ICON data:
 

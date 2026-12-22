@@ -1,7 +1,7 @@
 # Setting up a glacier
 
-> Work in progress: `mblm setup` and the model adapters are still to come;
-> the pipeline steps of 3 to 5 exist.
+> Work in progress: the model adapters and the fetch of outlines and DEMs
+> are still to come; until then the elevation bands come from a file.
 
 ## 1. Write `glacier.yml`
 
@@ -14,9 +14,10 @@ Start from `examples/glaciers/hintereisferner.yml`. Fields:
 | `name`, `lat`, `lon` | metadata and the point for which forcing is extracted |
 | `elevation_bands` | where the glacier geometry comes from (see below); `band_height` in m (default 30, OGGM's bin size) |
 | `forcing.<source>` | `schedule` (UTC times of updates), `forecast_at` (UTC time of the daily forecast fetch), `role` (`live` or `backfill`), `backfill_interval_days`, `start` (first day the historical file should cover; the backfill fills from here, the first model state is taken here), source `options`. The key is the source's plugin name. |
-| `runs` | list of runs; `{model, forcing}` for a computed run (every combination gets its own directory), plus `kind: imported` and `source: {importer, url or path, options}` for output fetched from elsewhere (model and forcing are then labels); optional `options` for the model and `python` (interpreter of another environment for this run; accepted now, honoured by `run daily` once the per-run subprocess exists) |
+| `runs` | list of runs; `{model, forcing}` for a computed run (every combination gets its own directory), plus `kind: imported` and `source: {importer, url or path, options}` for output fetched from elsewhere (model and forcing are then labels); optional `options` for the model and `python` (absolute path of another environment's interpreter in which this run's steps are executed; see `operations.md`) |
 | `retention` | how many model states and forecast files to keep |
-| `output_dir` | where figures go (default `<data_dir>/<id>/figures`) |
+| `figures` | `hydro_year_start_month` (default 10), `recent_days` (default 90), `plotlyjs` (`cdn` or `inline`); see `visualization.md` |
+| `output_dir` | where the figures are published (copied atomically after every daily run), e.g. a web folder; unset: they stay in `<data_dir>/<id>/figures` |
 | `healthcheck_url` | optional ping URL; keep it in an environment variable |
 | `daily_run_at` | optional UTC time of the daily model run (default: 30 min after the earliest update of a live source, 04:00 without one) |
 
@@ -55,11 +56,19 @@ way as `oggm_cluster`; until then convert them to a bands file.
 
 ## 2. Create the directory
 
-`mblm setup my_glacier.yml` (coming with the visualization) creates
-the tree, copies the configuration to `<data_dir>/<id>/glacier.yml`,
-fetches the static data and computes the elevation bands. Until then any
-pipeline command creates the tree, and the bands must be stored as
-`<data_dir>/<id>/static/elevation_bands.nc` (`ElevationBands.save`).
+```bash
+mblm setup my_glacier.yml --data-dir /path/to/data [--bands bands.nc|elevation_band_flowline.csv]
+```
+
+creates the tree, copies the configuration to `<data_dir>/<id>/glacier.yml`
+(the previous copy is kept as `glacier_old.yml` when it changed) and
+stores the elevation bands as `static/elevation_bands.nc`. The bands come
+from `--bands` or from `elevation_bands: {source: file, path: ...}`: a
+netCDF written by `ElevationBands.save` or an OGGM
+`elevation_band_flowline.csv` (binned with the configured `band_height`).
+Existing bands are kept unless `--force`. Fetching them for `source: oggm`
+or `oggm_cluster` is not available yet; `setup` says so and asks for a
+file. The command is safe to repeat.
 
 ## 3. Initial forcing
 
@@ -78,4 +87,6 @@ boundary the forcing covers from `start` on.
 
 `mblm cron render my_glacier.yml --data-dir /path/to/data` prints the
 crontab lines derived from the schedules in the configuration; set up the
-environment file of the cron wrapper first (see `operations.md`).
+environment file of the cron wrapper first (see `operations.md`). After
+the first `mblm run daily` the figures are in `<data_dir>/<id>/figures/`
+and, with `output_dir` set, published (see `visualization.md`).

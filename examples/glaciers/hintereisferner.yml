@@ -41,7 +41,12 @@ retention:
   states: 5                 # keep the model states of the last 5 days
   forecasts: 5              # keep the last 5 forecast files
 
+# figures:
+#   hydro_year_start_month: 10   # cumulative figure restarts on 1 October
+#   recent_days: 90
+#   plotlyjs: cdn                # or inline for offline pages
+
 # daily_run_at: "03:30"     # UTC; default: 30 min after the first live update
 
-output_dir: ${MBLM_OUTPUT_DIR:-}            # empty: <data_dir>/<id>/figures
+output_dir: ${MBLM_OUTPUT_DIR:-}            # publish target (web folder); empty: figures stay in <data_dir>/<id>/figures
 healthcheck_url: ${MBLM_HEALTHCHECK_URL:-}  # empty: no health check pings

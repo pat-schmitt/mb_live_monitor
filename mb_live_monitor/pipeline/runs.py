@@ -54,6 +54,10 @@ class RunOutcome:
     def ok(self) -> bool:
         return self.state == "ok"
 
+    @property
+    def label(self) -> str:
+        return f"{self.run} {self.step}"
+
 
 def _outcome(
     ctx: GlacierContext,

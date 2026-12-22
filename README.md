@@ -32,10 +32,13 @@ mblm models list             # which models
 mblm importers list          # which importers of external output
 mblm cron render examples/glaciers/hintereisferner.yml --data-dir /path/to/data
 
+# a new glacier (see docs/setup_glacier.md)
+mblm setup hef.yml --data-dir /path/to/data --bands elevation_band_flowline.csv
+
 # the steps the crontab calls (see docs/operations.md)
 mblm forcing update   hef.yml icon_ogd --data-dir /path/to/data
 mblm forcing backfill hef.yml acinn_archive --data-dir /path/to/data
-mblm run daily        hef.yml --data-dir /path/to/data
+mblm run daily        hef.yml --data-dir /path/to/data   # runs, figures, publish
 mblm status           hef.yml --data-dir /path/to/data
 ```
 
@@ -47,7 +50,8 @@ mblm status           hef.yml --data-dir /path/to/data
 | [docs/architecture.md](docs/architecture.md) | the daily cycle, runs (model x forcing), file conventions |
 | [docs/data_layout.md](docs/data_layout.md) | the per-glacier runtime directory |
 | [docs/setup_glacier.md](docs/setup_glacier.md) | adding a glacier |
-| [docs/operations.md](docs/operations.md) | cron, schedules, logs, status |
+| [docs/operations.md](docs/operations.md) | cron, schedules, logs, status, runs in other environments |
+| [docs/visualization.md](docs/visualization.md) | figures, publishing, embedding on a website |
 | [docs/recovery.md](docs/recovery.md) | what to do when a glacier stops updating |
 | [docs/adding_a_forcing_source.md](docs/adding_a_forcing_source.md), [docs/adding_a_model.md](docs/adding_a_model.md), [docs/adding_an_importer.md](docs/adding_an_importer.md) | extending the monitor |
 | [docs/forcing/](docs/forcing), [docs/models/](docs/models) | one page per source and per model |

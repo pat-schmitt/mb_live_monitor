@@ -37,14 +37,18 @@
 | 2 `run historical <run>` | in `run daily`, 30 min after the first live update | newest valid state, complete historical forcing | one state per model step, `runs/<run>/smb/historical_smb.nc` (extended) |
 | 3 `run forecast <run>` | after 2 | newest state, historical + future forcing | `runs/<run>/smb/future_smb.nc` (replaced, previous archived) |
 | 3b `run import <run>` | in `run daily`, imported runs only | the provider's output | both smb files of the run (past intervals historical, later ones future) |
-| 4 `figures`, `publish` | after 3 | smb files of all runs | figures and interactive snippets in the configured output folder (next PR) |
+| 4 `figures` | after 3 | smb files of all runs | `figures/`: PNG (matplotlib), standalone HTML and figure JSON (Plotly), CSV (`visualization.md`) |
+| 5 `publish` | after 4 | `figures/` | atomic copies in `output_dir` (the web folder), previous version kept |
 
-`mblm run daily` runs 2, 3 and 3b for every run of a glacier (`pipeline/`),
+`mblm run daily` runs 2 to 5 for every run of a glacier (`pipeline/`),
 the forcing steps run at their own times. Every step records its outcome
 in `status.json` (`monitoring/status.py`) under `forcing:<source>`,
-`forcing:<source>:backfill`, `run:<key>:historical`, `run:<key>:forecast`
-or `run:<key>:import` with one of the states `ok`, `failed`, `waiting`
-(nothing to do yet: forcing incomplete, no new step; not an error), `stale`.
+`forcing:<source>:backfill`, `run:<key>:historical`, `run:<key>:forecast`,
+`run:<key>:import`, `figures` or `publish` with one of the states `ok`,
+`failed`, `waiting` (nothing to do yet: forcing incomplete, no new step;
+not an error), `stale`. A run with its own `python` interpreter has its
+steps executed in a subprocess of that interpreter (`pipeline/daily.py`);
+the outcome is read back from `status.json`.
 
 **Model steps.** A model declares its `time_step` (`1D` for daily models,
 `MS` for monthly ones such as PyGEM, `YS` for annual) besides the
@@ -176,12 +180,15 @@ mb_live_monitor/
   smb.py           the smb format: build, validate, read and extend the files
   state/           retained states, plausibility checks
   pipeline/        context (config -> plugins), forcing update and backfill,
-                   historical/forecast/import runs, daily orchestrator, crontab
+                   historical/forecast/import runs, figures and publish,
+                   daily orchestrator (incl. runs in another interpreter),
+                   setup of a glacier, crontab
   monitoring/      status.json, logging, health checks
-  visualization/   figures (next PR)
+  visualization/   plot table from the smb files, matplotlib PNGs, Plotly
+                   HTML/JSON/CSV
   cli.py           the `mblm` command
 scripts/cron/      cron wrapper and environment file template
 ```
 
-Not everything above exists yet; the restructure PR adds the foundations
-and the pipeline, the following PRs the sources, models and figures.
+The forcing sources, the model adapters and the health check follow in
+their own PRs.

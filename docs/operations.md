@@ -6,7 +6,7 @@
 |---|---|---|
 | `mblm forcing update <glacier.yml> <source>` | fetch the newest data of a live source, extend `historical_climate.nc`, fetch the multi-day forecast in the `forecast_at` slot (or with `--forecast`), derive the daily files, report remaining gaps | `forcing:<source>` |
 | `mblm forcing backfill <glacier.yml> <source>` | close the gaps of `historical_climate.nc` from the source's archive, from `forcing.<source>.start` (or `--from`) on; skipped when `backfill_interval_days` has not passed (`--force` overrides) | `forcing:<source>:backfill` |
-| `mblm run daily <glacier.yml>` | for every run: historical run then forecast run (computed) or import (imported); `--run <key>` restricts it | `run:<key>:historical`, `run:<key>:forecast`, `run:<key>:import` |
+| `mblm run daily <glacier.yml>` | for every run: historical run then forecast run (computed) or import (imported), then the figures of all runs and their publication; `--run <key>` restricts the runs | `run:<key>:historical`, `run:<key>:forecast`, `run:<key>:import`, `figures`, `publish` |
 
 All of them take `--data-dir` (default `$MBLM_DATA_DIR`) and `--log-level`,
 print one line per outcome and exit non-zero only when a step `failed`.
@@ -15,8 +15,27 @@ model step is possible.
 
 The single steps are also available for hand use: `mblm run historical`
 (with `--from-date` to rerun from an older state), `mblm run forecast`,
-`mblm run import`, and `mblm smb <glacier.yml>` validates and summarizes
-the smb files of every run.
+`mblm run import`, `mblm figures` (rebuild and publish, `--no-publish` to
+only rebuild), and `mblm smb <glacier.yml>` validates and summarizes the
+smb files of every run. `mblm setup <glacier.yml>` prepares a new glacier
+(see `setup_glacier.md`).
+
+## A run in another environment
+
+A model whose dependencies conflict with the rest can live in its own
+environment: set `python` of that run in `glacier.yml` to the absolute
+path of the interpreter (via `${VAR}` from the environment file). The
+package must be installed in that environment too. `run daily` then
+executes the run's steps in a subprocess with that interpreter (`mblm run
+historical|forecast|import --run <key>`), which records its outcome in
+`status.json` like any other step; the forcing steps, the figures and the
+publication stay in the main environment. One cron entry and one lock
+per glacier as before.
+
+Plugins outside the package (a model or source from another repository)
+are loaded through the environment variable `MBLM_PLUGINS`, a
+comma-separated list of modules imported before any command runs; the
+cron environment file is the place to set it.
 
 ## Schedules
 

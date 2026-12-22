@@ -34,6 +34,7 @@ EXTRAS: dict[str, tuple[str, str]] = {
     "era5": ("forcing source 'era5'", "environment/forcing-era5.yml"),
     "oggm": ("model 'oggm'", "environment/model-oggm.yml"),
     "cosipy": ("model 'cosipy'", "environment/model-cosipy.yml"),
+    "viz": ("interactive figures (Plotly)", "environment/viz.yml"),
 }
 
 

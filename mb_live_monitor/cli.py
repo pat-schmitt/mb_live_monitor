@@ -2,9 +2,9 @@
 
 Inspection: ``config validate|show|paths``, ``status``, ``cron render``,
 ``forcing list``, ``models list``, ``importers list``, ``smb``.
-Pipeline steps (what the crontab calls): ``forcing update|backfill``,
-``run daily|historical|forecast|import``. The figure and publish commands
-follow with the visualization.
+Setting up a glacier: ``setup``. Pipeline steps (what the crontab calls):
+``forcing update|backfill``, ``run daily|historical|forecast|import``,
+``figures`` (rebuild and publish by hand).
 """
 
 from __future__ import annotations
@@ -125,6 +125,25 @@ def _build_parser() -> argparse.ArgumentParser:
     _glacier_args(smb)
     smb.add_argument("--run", action="append", help="run key (repeatable)")
 
+    figures = sub.add_parser("figures", help="rebuild the figures and publish them")
+    _glacier_args(figures)
+    figures.add_argument(
+        "--no-publish", action="store_true", help="write the figures, do not publish"
+    )
+
+    setup = sub.add_parser(
+        "setup", help="create the runtime directory of a glacier from its glacier.yml"
+    )
+    _glacier_args(setup)
+    setup.add_argument(
+        "--bands",
+        help="elevation bands file (netCDF or OGGM elevation_band_flowline.csv); "
+        "default: elevation_bands.path of the configuration",
+    )
+    setup.add_argument(
+        "--force", action="store_true", help="replace existing elevation bands"
+    )
+
     return parser
 
 
@@ -154,13 +173,37 @@ def _report(outcomes) -> int:
     """Print one line per outcome; exit code 1 if anything failed."""
     failed = False
     for o in outcomes:
-        label = f"{o.run} {o.step}" if hasattr(o, "run") else f"forcing {o.source}"
-        text = f"{label}: {o.state}"
+        text = f"{o.label}: {o.state}"
         if o.message:
             text += f" ({o.message})"
         print(text)
         failed = failed or o.state == "failed"
     return 1 if failed else 0
+
+
+def _cmd_figures(args: argparse.Namespace) -> int:
+    from .pipeline.figures import make_figures, publish
+
+    ctx = _context(args)
+    outcomes = [make_figures(ctx)]
+    if outcomes[0].ok and not args.no_publish:
+        outcomes.append(publish(ctx))
+    return _report(outcomes)
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    from .monitoring.logging import setup_logging
+    from .pipeline.setup import setup_glacier
+
+    setup_logging(level=args.log_level.upper())
+    ctx, report = setup_glacier(
+        args.path, args.data_dir, bands_file=args.bands, force=args.force
+    )
+    print(report.summary())
+    print(
+        f"next: mblm forcing backfill/update, then mblm run daily ({ctx.config_path})"
+    )
+    return 0
 
 
 def _cmd_forcing_update(args: argparse.Namespace) -> int:
@@ -340,7 +383,28 @@ _COMMANDS = {
     ("run", "forecast"): _cmd_run_forecast,
     ("run", "import"): _cmd_run_import,
     ("smb", None): _cmd_smb,
+    ("figures", None): _cmd_figures,
+    ("setup", None): _cmd_setup,
 }
+
+
+#: comma-separated modules to import before any command (plugins outside
+#: the package register themselves on import)
+PLUGINS_ENV = "MBLM_PLUGINS"
+
+
+def load_external_plugins() -> list[str]:
+    """Import the modules named in :data:`PLUGINS_ENV`; returns their names."""
+    import importlib
+    import os
+
+    names = [n.strip() for n in os.environ.get(PLUGINS_ENV, "").split(",") if n.strip()]
+    for name in names:
+        try:
+            importlib.import_module(name)
+        except ImportError as exc:
+            raise MBLMError(f"{PLUGINS_ENV}: cannot import {name!r}: {exc}") from exc
+    return names
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -349,6 +413,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     handler = _COMMANDS[(args.command, getattr(args, "subcommand", None))]
     try:
+        load_external_plugins()
         return handler(args)
     except MBLMError as exc:
         print(f"error: {exc}", file=sys.stderr)

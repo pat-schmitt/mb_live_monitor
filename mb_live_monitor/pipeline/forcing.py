@@ -32,6 +32,10 @@ class ForcingOutcome:
     def ok(self) -> bool:
         return self.state == "ok"
 
+    @property
+    def label(self) -> str:
+        return f"forcing {self.source}"
+
 
 # ------------------------------------------------------------------- update
 
