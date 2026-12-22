@@ -25,7 +25,7 @@ import xarray as xr
 from ..exceptions import DataFileError, ForcingError
 from ..io.backups import dated_backup, prune_dated
 from ..io.netcdf import MergeResult, append_timeseries, open_checked, write_netcdf
-from ..io.timeseries import TIME, Coverage, coverage, to_daily, to_index
+from ..io.timeseries import TIME, Coverage, coverage, find_gaps, to_daily, to_index
 from ..paths import GlacierPaths
 from . import variables as canon
 
@@ -203,9 +203,12 @@ class ForcingFiles:
         cov = self.coverage(which)
         if cov is None or cov.start > start or cov.end < start:
             return None
-        for first, _ in cov.gaps:
-            if first > start:
-                return first - cov.step
+        for first, last in cov.gaps:
+            if last < start:
+                continue  # a hole before ``start`` does not matter
+            if first <= start:
+                return None  # ``start`` itself lies in a hole
+            return first - cov.step
         return cov.end
 
     def _path(self, which: str, *, daily: bool = False) -> Path:
@@ -228,8 +231,11 @@ class ForcingFiles:
         """Load a window ``[t0, t1]`` of a forcing file for a model.
 
         With ``require_complete`` (default) the window must be fully covered
-        without gaps, otherwise :class:`ForcingError` is raised; this is what
-        makes a model run wait instead of running on partial input.
+        without gaps, otherwise :class:`ForcingError` (window not covered)
+        or :class:`DataFileError` (missing time steps inside it) is raised;
+        this is what makes a model run wait instead of running on partial
+        input. Holes outside the window do not matter: the file may still
+        have gaps before or after the steps a model is run for.
         """
         path = self._path(which, daily=daily)
         names = (
@@ -238,9 +244,7 @@ class ForcingFiles:
         if not path.exists():
             raise ForcingError(f"{self.source}: {path.name} does not exist")
         step = "1D" if daily else self.time_step
-        ds = open_checked(
-            path, required_vars=names, allow_gaps=not require_complete, step=step
-        )
+        ds = open_checked(path, required_vars=names, step=step)
         t0 = pd.Timestamp(t0) if t0 is not None else None
         t1 = pd.Timestamp(t1) if t1 is not None else None
         index = to_index(ds)
@@ -260,4 +264,36 @@ class ForcingFiles:
             raise ForcingError(
                 f"{self.source}: no data in {path.name} for [{t0}, {t1}]"
             )
+        if require_complete:
+            self._check_window_complete(window, t0, t1, step, path)
         return window[names]
+
+    def _check_window_complete(
+        self,
+        window: xr.Dataset,
+        t0: pd.Timestamp | None,
+        t1: pd.Timestamp | None,
+        step: str,
+        path: Path,
+    ) -> None:
+        """Raise :class:`DataFileError` if ``[t0, t1]`` has missing time steps.
+
+        Besides holes between the timestamps of ``window`` this catches a
+        missing ``t0`` or ``t1`` itself (the slice silently starts or ends at
+        the next available step).
+        """
+        index = to_index(window)
+        step_td = pd.Timedelta(step)
+        holes: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+        if t0 is not None and index[0] - t0 >= step_td:
+            holes.append((t0, index[0] - step_td))
+        holes += find_gaps(index, step_td)
+        if t1 is not None and t1 - index[-1] >= step_td:
+            holes.append((index[-1] + step_td, t1))
+        if holes:
+            shown = ", ".join(f"{a} to {b}" for a, b in holes[:3])
+            more = f" (+{len(holes) - 3} more)" if len(holes) > 3 else ""
+            raise DataFileError(
+                f"{self.source}: {path.name} has missing time steps in the "
+                f"requested window: {shown}{more}"
+            )
