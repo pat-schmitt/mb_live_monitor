@@ -1,0 +1,12 @@
+# Forcing source "acinn_archive": COSMO-1 / ICON-CH1 GRIB archive on the ACINN
+# server (historical data for calibration and backfill).
+#
+#   mamba env update -n mb_live_monitor -f environment/forcing-acinn_archive.yml
+#
+# Status: dependencies of the legacy extraction script; reviewed in the ACINN PR.
+name: mb_live_monitor
+channels:
+  - conda-forge
+dependencies:
+  - pygrib
+  - pyproj

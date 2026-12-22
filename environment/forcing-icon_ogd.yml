@@ -1,0 +1,12 @@
+# Forcing source "icon_ogd": MeteoSwiss ICON-CH1 via the Open Government Data API.
+#
+#   mamba env update -n mb_live_monitor -f environment/forcing-icon_ogd.yml
+#
+# Status: placeholder. The dependency list is completed in the ICON
+# integration PR (GRIB2 decoding with ecCodes, HTTP range requests).
+name: mb_live_monitor
+channels:
+  - conda-forge
+dependencies:
+  - eccodes
+  - python-eccodes

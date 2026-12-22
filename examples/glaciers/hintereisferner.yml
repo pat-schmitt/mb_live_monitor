@@ -1,0 +1,54 @@
+# Example glacier configuration: Hintereisferner (Ötztal Alps, Austria).
+#
+# Copy this file to <data_dir>/<id>/glacier.yml and adapt it. Values in
+# ${VAR:-default} form are read from the environment so that machine specific
+# settings never end up in version control.
+id: RGI60-11.00897
+rgi7_id: RGI2000-v7.0-G-11-00897   # optional, written into the output files
+name: Hintereisferner
+lat: 46.80
+lon: 10.76
+
+elevation_bands:
+  source: oggm_cluster      # preprocessed OGGM directory from the OGGM data server, binned here
+  band_height: 30           # m
+  # url / border / level select another preprocessed set; rgi_id overrides id;
+  # path: an OGGM directory already on disk (no download)
+
+forcing:                    # keys are plugin names (mblm forcing list)
+  icon_ogd:                 # ICON-CH1 via MeteoSwiss OGD, runs 00/06/12/18 UTC
+    schedule: ["03:00", "09:00", "15:00", "21:00"]   # UTC, 3 h after each run
+    forecast_at: "03:00"    # fetch the multi-day forecast in this slot
+    start: 2026-10-01       # first day the historical file should cover
+  acinn_archive:            # historical COSMO-1 / ICON-CH1 GRIB files at ACINN
+    role: backfill
+    schedule: ["04:30"]
+    backfill_interval_days: 7
+    start: 2025-10-01
+
+runs:                       # computed runs: every (model, forcing) combination
+  - {model: oggm,   forcing: icon_ogd}
+  - {model: cosipy, forcing: icon_ogd}
+  - {model: oggm,   forcing: acinn_archive}
+  # imported run: finished output from another group, only visualized here
+  # - model: glogem           # labels for directory and legend
+  #   forcing: era5
+  #   kind: imported
+  #   source:
+  #     importer: netcdf      # mblm importers list
+  #     url: https://example.org/hef/smb_daily.nc
+  #     options: {rename: {climatic_mb: smb}, time_step: 1D}
+
+retention:
+  states: 5                 # keep the model states of the last 5 days
+  forecasts: 5              # keep the last 5 forecast files
+
+# figures:
+#   hydro_year_start_month: 10   # cumulative figure restarts on 1 October
+#   recent_days: 90
+#   plotlyjs: cdn                # or inline for offline pages
+
+# daily_run_at: "03:30"     # UTC; default: 30 min after the first live update
+
+output_dir: ${MBLM_OUTPUT_DIR:-}            # publish target (web folder); empty: figures stay in <data_dir>/<id>/figures
+healthcheck_url: ${MBLM_HEALTHCHECK_URL:-}  # empty: no health check pings

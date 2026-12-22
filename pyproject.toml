@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mb_live_monitor"
+version = "0.1.0.dev0"
+description = "Live daily surface mass balance monitor for single glaciers"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "mb_live_monitor contributors" }]
+dependencies = [
+    "numpy",
+    "pandas",
+    "xarray",
+    "netCDF4",
+    "pyyaml",
+    "pydantic>=2",
+    "matplotlib",
+    "requests",
+]
+
+# Optional parts. Every extra has a matching mamba file in environment/ and a
+# page in docs/; keep the three in sync (see docs/installation.md).
+[project.optional-dependencies]
+# forcing sources
+icon_ogd = ["eccodes"]            # completed in the ICON integration PR
+acinn_archive = ["pygrib", "pyproj"]
+era5 = []                         # decided in the ERA5 PR
+# models: pins must match environment/model-*.yml and docs/models/*.md
+oggm = [
+    "oggm @ git+https://github.com/OGGM/oggm.git@d2d4170168f2c2993353f809713032524dca8084",
+]
+cosipy = []                       # pin pending
+# interactive figures (standalone HTML for the website)
+viz = ["plotly>=5"]
+# development
+test = ["pytest", "pytest-cov"]
+dev = ["ruff"]
+
+[project.scripts]
+mblm = "mb_live_monitor.cli:main"
+
+[project.urls]
+Repository = "https://github.com/pat-schmitt/mb_live_monitor"
+
+[tool.setuptools.packages.find]
+include = ["mb_live_monitor*"]
+
+[tool.setuptools.package-data]
+"mb_live_monitor.tests" = ["data/*.nc", "data/*.csv", "data/README.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["mb_live_monitor/tests"]
+markers = [
+    "network: needs internet access; deselected by default and skipped in CI",
+]
+addopts = "-m 'not network'"
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+# legacy script, reviewed in its own PR
+extend-exclude = ["mb_live_monitor/forcing/acinn_archive/build_dataset_from_acinn_server.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]

@@ -1,0 +1,229 @@
+"""Tests for ForcingFiles (historical/future/daily files of one source)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+from mb_live_monitor.exceptions import DataFileError, ForcingError
+from mb_live_monitor.forcing import variables as canon
+from mb_live_monitor.forcing.files import ForcingFiles
+from mb_live_monitor.io.backups import list_dated
+from mb_live_monitor.io.netcdf import open_checked
+from mb_live_monitor.paths import GlacierPaths
+from mb_live_monitor.tests.dummies import synthetic_hourly
+
+
+def hourly(start: str, hours: int, **kwargs):
+    return synthetic_hourly(pd.date_range(start, periods=hours, freq="1h"), **kwargs)
+
+
+@pytest.fixture
+def files(tmp_path) -> ForcingFiles:
+    paths = GlacierPaths(tmp_path, "G1")
+    paths.forcing_dir("src").mkdir(parents=True)
+    return ForcingFiles(paths, "src", variables=["tas", "pr"], keep_forecasts=2)
+
+
+def test_update_historical_merges_newest_wins(files):
+    first = files.update_historical(hourly("2026-06-01", 48))
+    assert first.n_added == 48 and files.historical.exists()
+    assert open_checked(files.historical)["tas"].attrs["units"] == "K"
+
+    overlapping = hourly("2026-06-02", 48, offset=1.0)
+    second = files.update_historical(overlapping)
+    assert second.n_added == 24 and second.n_replaced == 24
+    ds = open_checked(files.historical)
+    assert ds.time.size == 72
+    # the replaced hours carry the offset of the newer data
+    np.testing.assert_allclose(
+        ds["tas"].sel(time="2026-06-02T06:00").values,
+        overlapping["tas"].sel(time="2026-06-02T06:00").values,
+    )
+    assert files.historical.with_name("historical_climate_old.nc").exists()
+
+
+def test_update_historical_rejects_bad_data_before_writing(files):
+    files.update_historical(hourly("2026-06-01", 24))
+    before = files.historical.stat().st_mtime_ns
+
+    bad = hourly("2026-06-02", 24)
+    bad["pr"] = bad["pr"] - 5.0
+    with pytest.raises(ForcingError, match="sanity checks"):
+        files.update_historical(bad)
+    with pytest.raises(ForcingError, match="lacks variable"):
+        files.update_historical(hourly("2026-06-02", 24)[["tas"]])
+    assert files.historical.stat().st_mtime_ns == before
+    assert open_checked(files.historical).time.size == 24
+
+
+def test_replace_future_archives_and_prunes(files):
+    assert not files.future.exists()
+    for day in (1, 2, 3, 4):
+        files.replace_future(hourly(f"2026-06-0{day}", 24))
+    assert open_checked(files.future).time.values[0] == np.datetime64("2026-06-04")
+    archived = list_dated(files.archive_dir, "future_climate", ".nc")
+    # keep_forecasts=2, stamped with the start of the archived forecast
+    assert [p.name for p in archived] == [
+        "future_climate_2026-06-02T000000Z.nc",
+        "future_climate_2026-06-03T000000Z.nc",
+    ]
+
+    # an unreadable current forecast is still archived (wall-clock stamp)
+    files.future.write_bytes(b"garbage")
+    files.replace_future(hourly("2026-06-05", 24))
+    archived = list_dated(files.archive_dir, "future_climate", ".nc")
+    assert len(archived) == 2 and open_checked(files.future).time.size == 24
+
+
+def test_write_daily_complete_days_only(files):
+    assert files.write_daily() == {}
+    files.update_historical(hourly("2026-06-01", 60))  # 2.5 days
+    files.replace_future(hourly("2026-06-03T12:00", 36))  # half + one full day
+    written = files.write_daily()
+    assert set(written) == {"historical", "future"}
+    hist = open_checked(files.historical_daily)
+    assert hist.time.size == 2
+    assert hist["pr"].values[0] == pytest.approx(0.5 * 4)
+    assert hist["tas"].attrs["cell_methods"].startswith("time: mean")
+    fut = open_checked(files.future_daily)
+    assert fut.time.size == 1
+    assert fut.time.values[0] == np.datetime64("2026-06-04")
+
+
+def test_coverage(files):
+    assert files.coverage() is None
+    files.update_historical(hourly("2026-06-01", 24))
+    files.update_historical(hourly("2026-06-03", 24))
+    cov = files.coverage("historical")
+    assert cov.n == 48 and cov.n_missing == 24 and not cov.complete
+    with pytest.raises(ValueError):
+        files.coverage("past")
+
+
+def test_load_windows(files):
+    with pytest.raises(ForcingError, match="does not exist"):
+        files.load()
+    files.update_historical(hourly("2026-06-01", 48))
+
+    full = files.load("historical", "2026-06-01", "2026-06-02T23:00")
+    assert full.time.size == 48 and set(full.data_vars) == {"tas", "pr"}
+    only_tas = files.load(variables=["tas"], t0="2026-06-02")
+    assert set(only_tas.data_vars) == {"tas"} and only_tas.time.size == 24
+
+    with pytest.raises(ForcingError, match="starts"):
+        files.load(t0="2026-05-31")
+    with pytest.raises(ForcingError, match="ends"):
+        files.load(t1="2026-06-04")
+    with pytest.raises(ForcingError, match="no data"):
+        files.load(t0="2026-06-02T05:00", t1="2026-06-02T04:00")
+
+    # a gap inside the file: refused for model input, allowed when asked
+    files.update_historical(hourly("2026-06-04", 24))
+    with pytest.raises(DataFileError, match="missing time steps"):
+        files.load()
+    gappy = files.load(require_complete=False)
+    assert gappy.time.size == 72
+    partial = files.load(require_complete=False, t0="2026-06-04")
+    assert partial.time.size == 24
+
+
+def test_load_daily(files):
+    files.update_historical(hourly("2026-06-01", 72))
+    files.write_daily()
+    daily = files.load(daily=True, t0="2026-06-01", t1="2026-06-03")
+    assert daily.time.size == 3
+    with pytest.raises(ForcingError, match="ends"):
+        files.load(daily=True, t1="2026-06-04")
+
+
+def test_gaps_missing_days_and_complete_until(files):
+    ts = pd.Timestamp
+    # nothing yet
+    assert files.gaps() == []
+    assert files.gaps("2026-06-01") == [(ts("2026-06-01"), ts("2026-06-01"))]
+    assert files.complete_until("2026-06-01") is None
+
+    # day 1 arrives, day 2 comes late (an archive one day behind), day 3 is
+    # live: the newest data is appended anyway, the hole is reported
+    files.update_historical(hourly("2026-06-01", 24))
+    files.update_historical(hourly("2026-06-03", 24))
+    assert files.gaps() == [(ts("2026-06-02"), ts("2026-06-02T23:00"))]
+    assert files.gaps("2026-05-31") == [
+        (ts("2026-05-31"), ts("2026-05-31T23:00")),
+        (ts("2026-06-02"), ts("2026-06-02T23:00")),
+    ]
+    assert files.missing_days() == [ts("2026-06-02")]
+    assert files.missing_days("2026-05-31") == [ts("2026-05-31"), ts("2026-06-02")]
+    # a model may run up to the end of day 1 only, never across the hole
+    assert files.complete_until("2026-06-01") == ts("2026-06-01T23:00")
+    assert files.complete_until("2026-06-03") == ts("2026-06-03T23:00")
+    assert files.complete_until("2026-05-31") is None
+    assert files.complete_until("2026-06-04") is None
+    with pytest.raises(DataFileError, match="missing time steps"):
+        files.load(t0="2026-06-01", t1="2026-06-03T23:00")
+
+    # the backfill closes the hole; the live data around it stays
+    files.update_historical(hourly("2026-06-02", 24, offset=2.0))
+    assert files.gaps() == [] and files.missing_days() == []
+    assert files.complete_until("2026-06-01") == ts("2026-06-03T23:00")
+    assert files.load(t0="2026-06-01", t1="2026-06-03T23:00").time.size == 72
+
+    # a single missing hour counts as a missing day for the backfill
+    day4 = hourly("2026-06-04", 24).isel(time=[i for i in range(24) if i != 10])
+    files.update_historical(day4)
+    assert files.missing_days() == [ts("2026-06-04")]
+    assert files.complete_until("2026-06-01") == ts("2026-06-04T09:00")
+    assert files.write_daily()["historical"].exists()
+    assert open_checked(files.historical_daily).time.size == 3  # day 4 incomplete
+
+
+def test_real_icon_sample_standardize_and_aggregate(files, data_dir, tmp_path):
+    """Raw ICON-CH1 sample -> canonical names -> hourly file -> daily file."""
+    with xr.open_dataset(data_dir / "icon_ch1_hourly_sample.nc") as handle:
+        raw = handle.load()
+    assert set(raw.data_vars) == {"temp", "prcp"}
+    assert raw["temp"].attrs["units"] == "degC"
+
+    ds = canon.standardize(
+        raw, {"temp": "tas", "prcp": "pr"}, converters={"tas": canon.celsius_to_kelvin}
+    )
+    assert ds.time.size == 108 and canon.check_ranges(ds) == []
+    np.testing.assert_allclose(ds["tas"].values, raw["temp"].values + 273.15)
+
+    files.update_historical(ds)
+    daily = open_checked(files.write_daily()["historical"])
+    # four complete days; the running fifth day (12 h) is left out
+    assert [str(t)[:10] for t in daily.time.values] == [
+        "2026-12-09",
+        "2026-12-10",
+        "2026-12-11",
+        "2026-12-12",
+    ]
+    expect_tas = raw["temp"].to_series().resample("1D").mean() + 273.15
+    expect_pr = raw["prcp"].to_series().resample("1D").sum()
+    np.testing.assert_allclose(daily["tas"].values, expect_tas.values[:4], rtol=1e-5)
+    np.testing.assert_allclose(daily["pr"].values, expect_pr.values[:4], rtol=1e-5)
+    assert daily["tas"].attrs["units"] == "K"
+    assert daily["tas"].attrs["cell_methods"] == "time: mean (interval: 1 day)"
+    assert daily["pr"].attrs["cell_methods"] == "time: sum (interval: 1 day)"
+    assert daily["pr"].attrs["standard_name"] == "precipitation_amount"
+    # December at 2967 m: well below freezing, a snowy spell (> 50 mm in 4 days)
+    assert 250 < float(daily["tas"].mean()) < 275
+    assert float(daily["pr"].sum()) > 50 and float(daily["pr"].min()) >= 0
+
+    # one missing hour on 2026-12-11 drops that day from the daily file
+    paths = GlacierPaths(tmp_path, "G2")
+    paths.forcing_dir("src").mkdir(parents=True)
+    other = ForcingFiles(paths, "src", variables=["tas", "pr"])
+    other.update_historical(ds.isel(time=[i for i in range(108) if i != 60]))
+    assert other.missing_days() == [pd.Timestamp("2026-12-11")]
+    gappy = open_checked(other.write_daily()["historical"])
+    assert [str(t)[:10] for t in gappy.time.values] == [
+        "2026-12-09",
+        "2026-12-10",
+        "2026-12-12",
+    ]
+    np.testing.assert_allclose(gappy["tas"].values[:2], daily["tas"].values[:2])

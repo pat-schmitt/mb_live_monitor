@@ -1,0 +1,11 @@
+# Forcing source "era5": ERA5 reanalysis (calibration, backfill).
+#
+#   mamba env update -n mb_live_monitor -f environment/forcing-era5.yml
+#
+# Status: placeholder. The data source (CDS API, Open-Meteo, ...) and its
+# client library are decided in the ERA5 PR.
+name: mb_live_monitor
+channels:
+  - conda-forge
+dependencies:
+  - pip
