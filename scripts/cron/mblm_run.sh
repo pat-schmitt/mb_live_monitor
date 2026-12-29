@@ -8,7 +8,9 @@
 #   so no interpreter or data path is hard-coded here or in the crontab;
 # * takes a lock per <lock name> (normally the glacier id) so that a slow run
 #   is never started twice;
-# * execs the mblm CLI with the remaining arguments.
+# * execs the mblm CLI with the remaining arguments (python -P: the working
+#   directory of cron is not put on the module search path, so a checkout
+#   lying there cannot shadow the installed package).
 #
 # Crontab lines are generated with `mblm cron render`.
 set -euo pipefail
@@ -39,4 +41,4 @@ if ! flock -n 9; then
 fi
 
 echo "$(date -u +%FT%TZ) $lock_name: mblm $*"
-exec "$MBLM_PYTHON" -m mb_live_monitor.cli "$@"
+exec "$MBLM_PYTHON" -P -m mb_live_monitor.cli "$@"

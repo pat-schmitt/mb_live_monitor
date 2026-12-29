@@ -124,9 +124,9 @@ from a five-day forecast). The first state of a run comes from
   hour covered without a gap, and a model is only run up to that hour,
   never across a hole, so no figure ever shows the artefacts of incomplete
   forcing. The daily files contain complete days only.
-  `io/netcdf.open_checked(..., allow_gaps=False)` enforces completeness
-  when a window is loaded for a model, `io/timeseries.coverage` reports
-  gaps.
+  `ForcingFiles.load` refuses a window with missing time steps when it is
+  loaded for a model (holes elsewhere in the file do not matter),
+  `io/timeseries.coverage` reports gaps.
 * Dated backups live in `archive/` directories and are pruned to the last
   N (`io/backups.py`). Archived forecasts are stamped with the start of
   the forecast they contain.

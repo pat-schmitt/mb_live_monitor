@@ -180,6 +180,43 @@ def test_gaps_missing_days_and_complete_until(files):
     assert open_checked(files.historical_daily).time.size == 3  # day 4 incomplete
 
 
+def test_complete_until_with_start_inside_or_after_a_gap(files):
+    ts = pd.Timestamp
+    files.update_historical(hourly("2026-06-01", 24))
+    files.update_historical(hourly("2026-06-03", 48))
+    assert files.gaps() == [(ts("2026-06-02"), ts("2026-06-02T23:00"))]
+    # a start that lies in the hole is not covered at all
+    assert files.complete_until("2026-06-02") is None
+    assert files.complete_until("2026-06-02T12:00") is None
+    assert files.complete_until("2026-06-02T23:00") is None
+    # a hole before the start does not limit what is covered from there on
+    assert files.complete_until("2026-06-03") == ts("2026-06-04T23:00")
+    assert files.complete_until("2026-06-01") == ts("2026-06-01T23:00")
+
+
+def test_load_checks_only_the_requested_window(files):
+    files.update_historical(hourly("2026-06-01", 24))
+    files.update_historical(hourly("2026-06-03", 48))
+    # complete windows before and after the hole load fine
+    assert files.load(t0="2026-06-01", t1="2026-06-01T23:00").time.size == 24
+    assert files.load(t0="2026-06-03", t1="2026-06-04T23:00").time.size == 48
+    # windows touching the hole are refused, also when only t0 or t1 is missing
+    for t0, t1 in (
+        ("2026-06-01", "2026-06-03T23:00"),
+        ("2026-06-01T20:00", "2026-06-03T03:00"),
+        ("2026-06-02T23:00", "2026-06-03T05:00"),
+        ("2026-06-01T20:00", "2026-06-02"),
+        (None, None),
+    ):
+        with pytest.raises(DataFileError, match="missing time steps"):
+            files.load(t0=t0, t1=t1)
+    # the same for the daily file
+    files.write_daily()
+    assert files.load(daily=True, t0="2026-06-03", t1="2026-06-04").time.size == 2
+    with pytest.raises(DataFileError, match="missing time steps"):
+        files.load(daily=True, t0="2026-06-01", t1="2026-06-03")
+
+
 def test_real_icon_sample_standardize_and_aggregate(files, data_dir, tmp_path):
     """Raw ICON-CH1 sample -> canonical names -> hourly file -> daily file."""
     with xr.open_dataset(data_dir / "icon_ch1_hourly_sample.nc") as handle:

@@ -219,6 +219,40 @@ class DummyMonthlyModel(DummyModel):
         return RunResult(daily.state, monthly, components=components)
 
 
+@register_model
+class DummyHourlyModel(DummyModel):
+    """The dummy model on hourly forcing (like COSIPY): degree-hours in, one
+    value per day out. It relies on the forcing covering exactly ``[t0, t1)``
+    and aggregates everything it is given, as a real hourly model would."""
+
+    name = "dummy_hourly"
+    description = "hourly degree-day toy model for tests"
+    forcing_step = "1h"
+    time_step = "1D"
+
+    def run(self, state, forcing, bands, t0, t1) -> RunResult:
+        ddf = float(self.options.get("ddf", 5.0)) / 24.0
+        lapse = float(self.options.get("lapse_rate", -0.0065))
+        threshold = float(self.options.get("snow_threshold", 2.0))
+        ref_hgt = float(forcing.attrs.get("ref_hgt", float(np.mean(bands.height))))
+        temp_c = (
+            forcing["tas"].values[:, None]
+            - K0
+            + lapse * (bands.height - ref_hgt)[None, :]
+        )
+        prcp = forcing["pr"].values[:, None]
+        mb = np.where(temp_c < threshold, prcp, 0.0) - np.maximum(temp_c, 0.0) * ddf
+        hourly = xr.DataArray(
+            mb,
+            dims=(TIME, BAND),
+            coords={TIME: forcing[TIME].values, BAND: np.arange(bands.n)},
+        )
+        daily = hourly.resample({TIME: "1D"}).sum()
+        new_snow = np.maximum(np.asarray(state["snow"]) + mb.sum(axis=0), 0.0)
+        new_state = {"snow": new_snow.tolist(), "valid_at": str(t1.date())}
+        return RunResult(new_state, daily)
+
+
 @register_importer
 class DummyImporter(ResultImporter):
     """Synthetic daily glacier-wide output, as a provider would deliver it.

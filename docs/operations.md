@@ -67,7 +67,9 @@ All crontab lines call `scripts/cron/mblm_run.sh <lock name> <mblm args>`:
 2. It takes a lock per glacier (`<data dir>/.locks/<id>.lock`); a run that
    finds the lock taken logs a line and exits 0, so a slow run is never
    started twice.
-3. It runs `python -m mb_live_monitor.cli` with the remaining arguments.
+3. It runs `python -P -m mb_live_monitor.cli` with the remaining arguments
+   (`-P` keeps cron's working directory off the module search path, so a
+   checkout lying there cannot shadow the installed package).
 
 Generate the crontab lines with
 
