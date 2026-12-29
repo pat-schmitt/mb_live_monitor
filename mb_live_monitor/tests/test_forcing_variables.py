@@ -61,6 +61,7 @@ def test_apply_attrs_and_ranges():
 
     nan = _ds(tas=[np.nan] * 4)
     assert canon.check_ranges(nan, ["tas"]) == ["'tas': all values are NaN"]
+    assert canon.check_ranges(nan, ["tas"], allow_all_nan=["tas"]) == []
 
 
 def test_standardize():

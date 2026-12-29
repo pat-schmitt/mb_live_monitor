@@ -53,7 +53,7 @@ def test_two_runs_never_share_a_directory(tmp_path):
     dirs = {
         p.run_dir("oggm", "icon_ogd"),
         p.run_dir("cosipy", "icon_ogd"),
-        p.run_dir("oggm", "acinn_archive"),
+        p.run_dir("oggm", "era5"),
     }
     assert len(dirs) == 3
 

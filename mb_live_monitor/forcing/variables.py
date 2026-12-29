@@ -172,13 +172,25 @@ def apply_attrs(ds: xr.Dataset) -> xr.Dataset:
     return ds
 
 
-def check_ranges(ds: xr.Dataset, names: Iterable[str] | None = None) -> list[str]:
-    """Problems (empty = fine) of canonical variables outside their plausible range."""
+def check_ranges(
+    ds: xr.Dataset,
+    names: Iterable[str] | None = None,
+    *,
+    allow_all_nan: Iterable[str] = (),
+) -> list[str]:
+    """Problems (empty = fine) of canonical variables outside their plausible range.
+
+    A variable without a single value is a problem too, unless it is listed
+    in ``allow_all_nan`` (a documented gap of the source).
+    """
     selected = check_names(names) if names is not None else list(ds.data_vars)
     ranges = {n: CANONICAL[n].valid_range for n in selected if n in CANONICAL}
     problems = _check_ranges(ds, ranges)
+    nan_ok = set(allow_all_nan)
     for name in ranges:
-        if name in ds.data_vars and bool(ds[name].isnull().all()):
+        if name in nan_ok or name not in ds.data_vars:
+            continue
+        if bool(ds[name].isnull().all()):
             problems.append(f"{name!r}: all values are NaN")
     return problems
 

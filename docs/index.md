@@ -45,7 +45,6 @@ recovery
 :maxdepth: 1
 
 forcing/icon_ogd
-forcing/acinn_archive
 forcing/era5
 ```
 

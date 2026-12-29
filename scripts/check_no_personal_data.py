@@ -38,9 +38,6 @@ PATTERNS: dict[str, re.Pattern[str]] = {
 # give a reason; every entry is temporary.
 ALLOWLIST: dict[str, str] = {
     "scripts/check_no_personal_data.py": "contains the patterns themselves",
-    "mb_live_monitor/forcing/acinn_archive/build_dataset_from_acinn_server.py": (
-        "legacy script with hard-coded server paths; cleaned up in the ACINN PR"
-    ),
 }
 
 SKIP_DIRS = {

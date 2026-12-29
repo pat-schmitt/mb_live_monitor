@@ -32,7 +32,6 @@ Add each option with `mamba env update -n mb_live_monitor -f <file>`.
 | Option | Kind | Environment file | Status |
 |---|---|---|---|
 | `icon_ogd` | forcing | `environment/forcing-icon_ogd.yml` | placeholder, completed in the ICON PR |
-| `acinn_archive` | forcing | `environment/forcing-acinn_archive.yml` | dependencies of the legacy script |
 | `era5` | forcing | `environment/forcing-era5.yml` | placeholder, decided in the ERA5 PR |
 | `oggm` | model | `environment/model-oggm.yml` | pinned to OGGM commit `d2d4170` (2026-08-11), see `docs/models/oggm.md` |
 | `cosipy` | model | `environment/model-cosipy.yml` | placeholder, pin to be decided |

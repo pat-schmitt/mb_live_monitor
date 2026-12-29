@@ -50,4 +50,6 @@ JSON state).
    needs no special code: the run gets its own `python` in `glacier.yml`
    and the orchestrator executes its steps there (`operations.md`). An
    adapter maintained outside this repository is registered the same way
-   and loaded via `MBLM_PLUGINS`.
+   and found through an entry point of the group `mb_live_monitor.models`
+   (or loaded via `MBLM_PLUGINS`), as described for forcing sources in
+   `adding_a_forcing_source.md`.

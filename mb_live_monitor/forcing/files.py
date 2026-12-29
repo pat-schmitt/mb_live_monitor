@@ -19,6 +19,7 @@ from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import xarray as xr
 
@@ -28,6 +29,7 @@ from ..io.netcdf import MergeResult, append_timeseries, open_checked, write_netc
 from ..io.timeseries import TIME, Coverage, coverage, find_gaps, to_daily, to_index
 from ..paths import GlacierPaths
 from . import variables as canon
+from .fill import FLAG_SUFFIX, INSERTED_FLAGS, flagged_gaps
 
 logger = logging.getLogger(__name__)
 
@@ -57,22 +59,33 @@ class ForcingFiles:
 
     # -------------------------------------------------------------- writing
 
-    def _check_incoming(self, ds: xr.Dataset, what: str) -> None:
+    def _check_incoming(self, ds: xr.Dataset, what: str) -> list[str]:
+        """Refuse unusable data; returns the variables accepted as a
+        documented gap (no value at all, every hour flagged as missing)."""
         missing = [v for v in self.variables if v not in ds.data_vars]
         if missing:
             raise ForcingError(f"{self.source}: {what} lacks variable(s) {missing}")
-        problems = canon.check_ranges(ds, self.variables)
+        # a variable without a single value is accepted when the source
+        # flagged every hour as not fillable (a documented gap of the source)
+        flagged_gap = flagged_gaps(ds, self.variables)
+        problems = canon.check_ranges(ds, self.variables, allow_all_nan=flagged_gap)
         if problems:
             raise ForcingError(
                 f"{self.source}: {what} rejected by sanity checks: "
                 + "; ".join(problems)
             )
+        return flagged_gap
 
     def update_historical(self, ds: xr.Dataset) -> MergeResult:
-        """Merge new data into ``historical_climate.nc`` (newest wins)."""
+        """Merge new data into ``historical_climate.nc`` (newest wins). The
+        run markers ``model``/``lead`` of hours one piece lacks get their
+        "outside the source" values (the flags get 0 by the merge itself)."""
         self._check_incoming(ds, "new historical data")
         result = append_timeseries(
-            self.historical, canon.apply_attrs(ds), required_vars=self.variables
+            self.historical,
+            canon.apply_attrs(ds),
+            required_vars=self.variables,
+            int_fill=INSERTED_FLAGS,
         )
         return result
 
@@ -127,22 +140,35 @@ class ForcingFiles:
             ds = open_checked(hourly, required_vars=self.variables)
             if len(to_index(ds)) < 2:
                 continue
-            ds_daily = to_daily(ds, how=how)
+            # flags and run markers: the day's most uncertain value, not a mean
+            markers = [
+                v
+                for v in ds.data_vars
+                if v.endswith(FLAG_SUFFIX) or v in INSERTED_FLAGS
+            ]
+            ds_daily = to_daily(ds, how={**how, **{v: "max" for v in markers}})
             if ds_daily[TIME].size == 0:
                 logger.warning("%s: no complete day in %s", self.source, hourly.name)
                 continue
+            for v in markers:
+                if v in ds_daily and not bool(ds_daily[v].isnull().any()):
+                    attrs = dict(ds_daily[v].attrs)
+                    ds_daily[v] = ds_daily[v].astype(ds[v].dtype)
+                    ds_daily[v].attrs = attrs
             write_netcdf(ds_daily, daily)
             written[name] = daily
         return written
 
     # -------------------------------------------------------------- reading
 
+    def _open(self, which: str = "historical") -> xr.Dataset | None:
+        path = self._path(which)
+        return open_checked(path) if path.exists() else None
+
     def coverage(self, which: str = "historical") -> Coverage | None:
         """Coverage of the hourly historical or future file (None if absent)."""
-        path = self._path(which)
-        if not path.exists():
-            return None
-        return coverage(open_checked(path), self.time_step)
+        ds = self._open(which)
+        return coverage(ds, self.time_step) if ds is not None else None
 
     # ------------------------------------------------------- gaps / backfill
     #
@@ -151,42 +177,76 @@ class ForcingFiles:
     # that delivers a day only one day later). The gaps are reported here so
     # that the backfill step can close them, and models only run up to the
     # last hour that is covered without a gap (``complete_until``), never
-    # across a hole.
+    # across a hole. An hour whose value of one of the files' variables is
+    # missing (a gap the source flagged as not fillable) is a hole as well.
+
+    def _gaps_of(self, ds: xr.Dataset) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+        """Gaps of a loaded file: missing time steps and time steps whose
+        value of one of the files' variables is missing."""
+        step = pd.Timedelta(self.time_step)
+        index = to_index(ds)
+        found = list(coverage(ds, self.time_step).gaps)
+        bad = np.zeros(index.size, dtype=bool)
+        for name in self.variables:
+            if name in ds.data_vars and TIME in ds[name].dims:
+                missing = ds[name].isnull()
+                other = [d for d in missing.dims if d != TIME]
+                if other:
+                    missing = missing.any(other)
+                bad |= np.asarray(missing.values, dtype=bool)
+        found += _ranges_of(index[bad], step)
+        return _merge_ranges(found, step)
 
     def gaps(
-        self, start: pd.Timestamp | str | None = None, which: str = "historical"
+        self,
+        start: pd.Timestamp | str | None = None,
+        which: str = "historical",
+        until: pd.Timestamp | str | None = None,
     ) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
         """Missing intervals ``(first_missing, last_missing)`` of a file.
 
-        With ``start`` the file is expected to cover from ``start`` on, so a
-        file that begins later reports a leading gap as well. A missing file
-        is one gap from ``start`` to ``start`` (the caller knows nothing
-        better) or no gap at all without ``start``.
+        Missing time steps and time steps with a missing value of one of
+        the variables count. With ``start`` the file is expected to cover
+        from ``start`` on, so a file that begins later reports a leading
+        gap as well; with ``until`` it is expected to reach that time step
+        (a source without a live feed), so a file that ends earlier reports
+        a trailing gap. A missing file is one gap from ``start`` to
+        ``until`` (or to ``start``: the caller knows nothing better; or
+        from ``until`` to ``until`` without ``start``), no gap at all
+        without both.
         """
         step = pd.Timedelta(self.time_step)
-        cov = self.coverage(which)
-        if cov is None:
-            if start is None:
+        start = pd.Timestamp(start) if start is not None else None
+        until = pd.Timestamp(until) if until is not None else None
+        ds = self._open(which)
+        if ds is None:
+            if start is None and until is None:
                 return []
-            start = pd.Timestamp(start)
-            return [(start, start)]
-        found = list(cov.gaps)
-        if start is not None:
-            start = pd.Timestamp(start)
-            if cov.start > start:
-                found.insert(0, (start, cov.start - step))
-        return found
+            if start is None:
+                return [(until, until)]
+            return [(start, max(until, start) if until is not None else start)]
+        cov = coverage(ds, self.time_step)
+        found = self._gaps_of(ds)
+        if start is not None and cov.start > start:
+            found.append((start, cov.start - step))
+        if until is not None and cov.end < until:
+            found.append((cov.end + step, until))
+        return _merge_ranges(found, step)
 
     def missing_days(
-        self, start: pd.Timestamp | str | None = None, which: str = "historical"
+        self,
+        start: pd.Timestamp | str | None = None,
+        which: str = "historical",
+        until: pd.Timestamp | str | None = None,
     ) -> list[pd.Timestamp]:
         """Days (00:00 UTC) with at least one missing time step, ascending.
 
         This is the unit an archive backfill works with: it fetches whole
-        days and merges them, newest data winning on overlap.
+        days and merges them, newest data winning on overlap. ``start`` and
+        ``until`` as in :meth:`gaps`.
         """
         days: set[pd.Timestamp] = set()
-        for first, last in self.gaps(start, which):
+        for first, last in self.gaps(start, which, until):
             days.update(pd.date_range(first.normalize(), last.normalize(), freq="1D"))
         return sorted(days)
 
@@ -195,15 +255,18 @@ class ForcingFiles:
     ) -> pd.Timestamp | None:
         """Last timestamp covered without a gap from ``start`` on.
 
-        ``None`` when ``start`` itself is not covered. This is the upper
-        bound of what a model may be run with: data after the first gap
-        waits until the backfill has closed it.
+        ``None`` when ``start`` itself is not covered (or lies in a gap).
+        This is the upper bound of what a model may be run with: data after
+        the first gap waits until the backfill has closed it.
         """
         start = pd.Timestamp(start)
-        cov = self.coverage(which)
-        if cov is None or cov.start > start or cov.end < start:
+        ds = self._open(which)
+        if ds is None:
             return None
-        for first, last in cov.gaps:
+        cov = coverage(ds, self.time_step)
+        if cov.start > start or cov.end < start:
+            return None
+        for first, last in self._gaps_of(ds):
             if last < start:
                 continue  # a hole before ``start`` does not matter
             if first <= start:
@@ -231,11 +294,12 @@ class ForcingFiles:
         """Load a window ``[t0, t1]`` of a forcing file for a model.
 
         With ``require_complete`` (default) the window must be fully covered
-        without gaps, otherwise :class:`ForcingError` (window not covered)
-        or :class:`DataFileError` (missing time steps inside it) is raised;
-        this is what makes a model run wait instead of running on partial
-        input. Holes outside the window do not matter: the file may still
-        have gaps before or after the steps a model is run for.
+        without gaps, otherwise :class:`ForcingError` (window not covered,
+        or missing values of a variable inside it: a gap the source could
+        not fill) or :class:`DataFileError` (missing time steps inside it)
+        is raised; this is what makes a model run wait instead of running
+        on partial input. Holes outside the window do not matter: the file
+        may still have gaps before or after the steps a model is run for.
         """
         path = self._path(which, daily=daily)
         names = (
@@ -266,6 +330,12 @@ class ForcingFiles:
             )
         if require_complete:
             self._check_window_complete(window, t0, t1, step, path)
+            holes = [v for v in names if bool(window[v].isnull().any())]
+            if holes:
+                raise ForcingError(
+                    f"{self.source}: {path.name} has missing values of {holes} in "
+                    f"[{t0}, {t1}] (a gap the source could not fill)"
+                )
         return window[names]
 
     def _check_window_complete(
@@ -297,3 +367,29 @@ class ForcingFiles:
                 f"{self.source}: {path.name} has missing time steps in the "
                 f"requested window: {shown}{more}"
             )
+
+
+def _ranges_of(
+    stamps: pd.DatetimeIndex, step: pd.Timedelta
+) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Consecutive time steps of ``stamps`` grouped into ``(first, last)``."""
+    out: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    for stamp in stamps:
+        if out and stamp - out[-1][1] == step:
+            out[-1] = (out[-1][0], stamp)
+        else:
+            out.append((stamp, stamp))
+    return out
+
+
+def _merge_ranges(
+    ranges: list[tuple[pd.Timestamp, pd.Timestamp]], step: pd.Timedelta
+) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Sorted ranges with overlapping and adjacent ones joined."""
+    out: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    for first, last in sorted(ranges):
+        if out and first <= out[-1][1] + step:
+            out[-1] = (out[-1][0], max(out[-1][1], last))
+        else:
+            out.append((first, last))
+    return out

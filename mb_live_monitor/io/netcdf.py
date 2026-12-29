@@ -16,6 +16,7 @@ over time (``historical_climate.nc``, ``historical_smb.nc``, ...):
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -27,7 +28,7 @@ import xarray as xr
 from ..exceptions import DataFileError
 from .atomic import atomic_replace
 from .backups import rotate_old
-from .timeseries import TIME, find_gaps, to_index
+from .timeseries import FLAG_SUFFIX, TIME, find_gaps, to_index
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +47,9 @@ def validate_timeseries(
 
     Checks: a ``time`` coordinate of datetime type exists and is non-empty,
     strictly increasing and without duplicates; ``required_vars`` exist and
-    are not entirely NaN.
+    are not entirely NaN. A variable accompanied by its flag
+    (``<name>_filled``, see :data:`~mb_live_monitor.io.timeseries.FLAG_SUFFIX`)
+    may be entirely NaN: its producer documented the gap in the flag.
 
     Gaps (missing time steps between the first and the last timestamp) are
     allowed by default, because files such as ``historical_climate.nc`` are
@@ -79,6 +82,8 @@ def validate_timeseries(
     if missing:
         raise DataFileError(f"{source}: missing variable(s) {missing}")
     for var in required_vars:
+        if f"{var}{FLAG_SUFFIX}" in ds.data_vars:
+            continue
         if bool(ds[var].isnull().all()):
             raise DataFileError(f"{source}: variable {var!r} contains only NaN")
 
@@ -163,13 +168,20 @@ class MergeResult:
 
 
 def merge_by_time(
-    old: xr.Dataset, new: xr.Dataset, *, priority: Priority = "new"
+    old: xr.Dataset,
+    new: xr.Dataset,
+    *,
+    priority: Priority = "new",
+    int_fill: Mapping[str, int] | None = None,
 ) -> MergeResult:
     """Combine two time series; overlapping timestamps are taken from ``priority``.
 
     Variables present in only one of the two are kept and filled with NaN
-    where the other has no data. Global and variable attributes of ``old``
-    take precedence.
+    where the other has no data, except integer variables: a flag
+    (``<name>_filled``) gets 0 (a source value), a variable named in
+    ``int_fill`` the value given there, so they keep their integer type.
+    Attributes of ``old`` take precedence; global attributes that only
+    ``new`` has are added.
     """
     validate_timeseries(old, source="old")
     validate_timeseries(new, source="new")
@@ -190,12 +202,23 @@ def merge_by_time(
     keep = "last" if priority == "new" else "first"
     mask = ~pd.Index(combined[TIME].values).duplicated(keep=keep)
     merged = combined.isel({TIME: mask}).sortby(TIME)
-    merged.attrs = dict(old.attrs)
+    merged.attrs = {**new.attrs, **old.attrs}
     for name, da in merged.data_vars.items():
         if name in old.data_vars:
             da.attrs = dict(old[name].attrs)
         elif name in new.data_vars:
             da.attrs = dict(new[name].attrs)
+    fills = {name: 0 for name in merged.data_vars if str(name).endswith(FLAG_SUFFIX)}
+    fills.update(int_fill or {})
+    for name, value in fills.items():
+        if name not in merged.data_vars:
+            continue
+        dtype = (old if name in old.data_vars else new)[name].dtype
+        if not np.issubdtype(dtype, np.integer) or merged[name].dtype == dtype:
+            continue
+        attrs = dict(merged[name].attrs)
+        merged[name] = merged[name].fillna(value).astype(dtype)
+        merged[name].attrs = attrs
     merged[TIME].encoding = dict(old[TIME].encoding)
     return MergeResult(merged, n_added, n_replaced, merged[TIME].size)
 
@@ -208,18 +231,20 @@ def append_timeseries(
     backup: bool = True,
     create: bool = True,
     required_vars: tuple[str, ...] | list[str] = (),
+    int_fill: Mapping[str, int] | None = None,
 ) -> MergeResult:
     """Merge ``new`` into the file at ``path`` and write it back atomically.
 
     If the file does not exist and ``create`` is True, ``new`` becomes the
     file. With ``backup`` the previous version is kept as ``<name>_old.nc``.
     Nothing is written when the merge adds or replaces no timestamp.
+    ``int_fill`` is passed to :func:`merge_by_time`.
     """
     path = Path(path)
     validate_timeseries(new, required_vars=required_vars, source="new data")
     if path.exists():
         old = open_checked(path, required_vars=required_vars)
-        result = merge_by_time(old, new, priority=priority)
+        result = merge_by_time(old, new, priority=priority, int_fill=int_fill)
         if not result.changed:
             logger.info("%s: nothing new, file untouched", path)
             return result

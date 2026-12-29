@@ -21,7 +21,7 @@
 
 | Term | Meaning |
 |---|---|
-| forcing source | a provider of meteorological input (`icon_ogd`, `acinn_archive`, `era5`), configured per glacier with its own UTC schedule |
+| forcing source | a provider of meteorological input (`icon_ogd`, `era5`, or one from another distribution plugged in through an entry point), configured per glacier with its own UTC schedule |
 | model | a mass balance model adapter (`oggm`, `cosipy`), installed as a pinned dependency |
 | importer | a reader of finished output produced elsewhere (`netcdf`), for runs that are only visualized here |
 | run | one (model, forcing) combination for one glacier, key `<model>__<forcing>`; `kind: computed` (model runs here) or `kind: imported` (output fetched by an importer, model and forcing are labels) |
@@ -123,10 +123,14 @@ from a five-day forecast). The first state of a run comes from
   all gaps are closed; `ForcingFiles.complete_until(start)` gives the last
   hour covered without a gap, and a model is only run up to that hour,
   never across a hole, so no figure ever shows the artefacts of incomplete
-  forcing. The daily files contain complete days only.
-  `ForcingFiles.load` refuses a window with missing time steps when it is
-  loaded for a model (holes elsewhere in the file do not matter),
-  `io/timeseries.coverage` reports gaps.
+  forcing. An hour whose value of a variable is missing (a gap the source
+  flagged as not fillable) is a hole like a missing time step. For a
+  source with role `backfill`, whose file no live update extends, the
+  days up to yesterday count as missing too, so its file grows with the
+  archive. The daily files contain complete days only.
+  `ForcingFiles.load` refuses a window with missing time steps or missing
+  values when it is loaded for a model (holes elsewhere in the file do
+  not matter), `io/timeseries.coverage` reports gaps.
 * Dated backups live in `archive/` directories and are pruned to the last
   N (`io/backups.py`). Archived forecasts are stamped with the start of
   the forecast they contain.

@@ -104,9 +104,94 @@ def test_forcing_and_model_registries():
 
     assert get_source("dummy_source") is DummySource
     assert get_model("dummy_model") is DummyModel
-    assert {"icon_ogd", "acinn_archive", "era5"} <= set(sources.names())
+    assert {"icon_ogd", "era5"} <= set(sources.names())
     assert {"oggm", "cosipy"} <= set(models.names())
     with pytest.raises(PluginError, match="not implemented yet"):
         get_source("era5")
     with pytest.raises(PluginError, match="not implemented yet"):
         get_model("oggm")
+
+
+def _fake_entry_points(monkeypatch, *specs: tuple[str, str, str]):
+    """Replace the installed entry points by ``(name, value, group)`` ones."""
+    from importlib.metadata import EntryPoint
+
+    import mb_live_monitor.registry as module
+
+    eps = [EntryPoint(*spec) for spec in specs]
+    monkeypatch.setattr(
+        module, "entry_points", lambda group: [e for e in eps if e.group == group]
+    )
+
+
+def test_entry_point_plugins(monkeypatch):
+    from mb_live_monitor.tests.dummies import DummySource
+
+    group = "mb_live_monitor.forcing_sources"
+    _fake_entry_points(
+        monkeypatch,
+        (
+            "ep_source",
+            "mb_live_monitor.tests._plugin_entry_point:EntryPointSource",
+            group,
+        ),
+        ("dummy_source", "mb_live_monitor.tests.dummies:DummySource", group),
+        ("wrong_name", "mb_live_monitor.tests.dummies:DummySource", group),
+        ("not_a_class", "mb_live_monitor.tests.dummies:register_source", group),
+        ("broken", "mb_live_monitor.tests.no_such_module:Thing", group),
+        ("missing", "mb_live_monitor.tests._plugin_missing_dep:Thing", group),
+    )
+    registry = PluginRegistry("forcing source", {"planned": "mb_live_monitor.nope"})
+    assert registry.names() == [
+        "broken",
+        "dummy_source",
+        "ep_source",
+        "missing",
+        "not_a_class",
+        "planned",
+        "wrong_name",
+    ]
+    # a class that registers itself on import is found under its name ...
+    assert registry.get("dummy_source") is DummySource
+    # ... and one that does not is registered by the registry
+    cls = registry.get("ep_source")
+    assert cls.name == "ep_source" and registry.is_loaded("ep_source")
+    assert registry.get("ep_source") is cls
+    with pytest.raises(PluginError, match="does not provide a forcing source class"):
+        registry.get("wrong_name")
+    with pytest.raises(PluginError, match="does not provide"):
+        registry.get("not_a_class")
+    with pytest.raises(PluginError, match="Unknown forcing source 'nope'"):
+        registry.get("nope")
+    with pytest.raises(MissingDependencyError):
+        registry.get("missing")
+    with pytest.raises(ImportError):
+        registry.get("broken")
+    described = dict(registry.describe())
+    assert described["dummy_source"] == "loaded"
+    assert described["ep_source"] == "loaded"
+    assert described["missing"] == "missing dependency"
+    assert described["broken"].startswith("import error (")
+    assert described["wrong_name"] == "incomplete"
+    # a registry of another kind does not see the group
+    assert PluginRegistry("model", {}).names() == []
+
+
+def test_plugin_packages(monkeypatch):
+    from mb_live_monitor.registry import plugin_packages
+
+    _fake_entry_points(
+        monkeypatch,
+        (
+            "a",
+            "mb_live_monitor.tests.dummies:DummySource",
+            "mb_live_monitor.forcing_sources",
+        ),
+        ("b", "some_plugin.models.adapter:Model", "mb_live_monitor.models"),
+        ("c", "other_plugin:Importer", "mb_live_monitor.importers"),
+        ("d", "unrelated:Thing", "console_scripts"),
+    )
+    monkeypatch.setenv("MBLM_PLUGINS", " env_plugin.module ,, ")
+    assert plugin_packages() == ["env_plugin", "other_plugin", "some_plugin"]
+    monkeypatch.delenv("MBLM_PLUGINS")
+    assert plugin_packages() == ["other_plugin", "some_plugin"]

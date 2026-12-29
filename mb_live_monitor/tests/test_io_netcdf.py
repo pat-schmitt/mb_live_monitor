@@ -145,6 +145,34 @@ def test_merge_fills_gaps_and_new_variables_with_nan():
     np.testing.assert_array_equal(merged["wind"].values[3:], [7.0, 8.0])
 
 
+def test_merge_fills_integer_flags_instead_of_nan():
+    """Flag variables one side lacks keep their integer type and get the
+    value given (the outer join would make them float with NaN)."""
+    old = make_ds("2026-01-01T00", 3)
+    new = make_ds(
+        "2026-01-01T05",
+        2,
+        extra={
+            "temp_filled": ("time", np.array([3, 3], dtype=np.int8)),
+            "lead": ("time", np.array([5, 6], dtype=np.int8)),
+        },
+    )
+    # a flag is recognised by its suffix: 0 (source) where the other lacks it
+    plain = merge_by_time(old, new).dataset
+    assert plain["temp_filled"].dtype == np.int8
+    assert plain["temp_filled"].values.tolist() == [0, 0, 0, 3, 3]
+    assert np.isnan(plain["lead"].values[:3]).all()  # no rule for it
+    merged = merge_by_time(old, new, int_fill={"lead": -1}).dataset
+    assert merged["lead"].dtype == np.int8
+    assert merged["lead"].values.tolist() == [-1, -1, -1, 5, 6]
+    # global attributes: the old file's win, the new piece's are added
+    old.attrs["only_old"] = 1
+    new.attrs.update({"only_new": 2, "ref_hgt": -1.0})
+    merged = merge_by_time(old, new).dataset
+    assert merged.attrs["only_old"] == 1 and merged.attrs["only_new"] == 2
+    assert merged.attrs["ref_hgt"] == old.attrs["ref_hgt"]
+
+
 def test_merge_identical_data_changes_nothing():
     old = make_ds("2026-01-01", 4)
     result = merge_by_time(old, old.isel(time=[1, 2]))

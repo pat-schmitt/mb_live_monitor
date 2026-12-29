@@ -52,7 +52,7 @@ def test_config_paths(example_config_path, tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert str(tmp_path / "RGI60-11.00897") in out
     assert "runs/cosipy__icon_ogd/" in out
-    assert "forcing/acinn_archive/" in out
+    assert "forcing/era5/" in out
 
 
 def test_config_paths_without_data_dir(example_config_path, capsys, monkeypatch):
