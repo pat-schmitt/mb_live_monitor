@@ -30,6 +30,12 @@ class ForcingError(MBLMError):
     """A forcing source could not deliver or store data."""
 
 
+class ForcingNotYetAvailable(ForcingError):
+    """The source has no data for the requested period yet (an archive that
+    has not moved past it); the caller should try again later rather than
+    treat it as a failure."""
+
+
 class ModelError(MBLMError):
     """A mass balance model failed to set up, load, run or save."""
 

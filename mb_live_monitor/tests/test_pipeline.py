@@ -9,7 +9,13 @@ import xarray as xr
 
 from mb_live_monitor.cli import main
 from mb_live_monitor.config import GlacierConfig
-from mb_live_monitor.exceptions import DataFileError, ModelError
+from mb_live_monitor.exceptions import (
+    DataFileError,
+    ForcingError,
+    ForcingNotYetAvailable,
+    ModelError,
+)
+from mb_live_monitor.forcing.registry import register as register_source
 from mb_live_monitor.glacier.elevation_bands import ElevationBands
 from mb_live_monitor.io.timeseries import ceil_step, floor_step
 from mb_live_monitor.paths import GlacierPaths
@@ -131,6 +137,82 @@ def test_update_forcing_and_backfill(ctx):
     # nothing left: still ok, nothing fetched
     out = backfill(ctx, "dummy_source", now=NOW)
     assert out.ok and "days_fetched" not in out.details
+
+
+@register_source
+class BackfillOnlySource(dummies.DummySource):
+    """An archive without live data, like an institute's model archive."""
+
+    name = "dummy_archive"
+    supports_forecast = False
+
+    def fetch_latest(self, point, variables, *, since=None):
+        raise ForcingError("archive without live data")
+
+    @property
+    def archive_start(self):
+        return pd.Timestamp("2026-06-03")
+
+
+def test_backfill_only_source_grows_to_yesterday(tmp_path):
+    forcing = {
+        **_config(tmp_path)["forcing"],
+        "dummy_archive": {
+            "role": "backfill",
+            "start": "2026-06-01",  # before the archive: clamped
+            "options": {"now": str(NOW)},
+        },
+    }
+    config = GlacierConfig.from_dict(_config(tmp_path, forcing=forcing))
+    paths = GlacierPaths(tmp_path, config.id)
+    paths.ensure(config)
+    ctx = GlacierContext(config, paths)
+    out = backfill(ctx, "dummy_archive", now=NOW)
+    assert out.ok, out.message
+    files = ctx.files("dummy_archive")
+    cov = files.coverage()
+    assert cov.start == pd.Timestamp("2026-06-03")
+    assert cov.end == pd.Timestamp("2026-06-09T23")  # yesterday, complete
+    assert out.details["days_fetched"] == 7 and out.details["missing_days_after"] == 0
+    assert files.historical_daily.exists()
+    # two days later the file grows by two days; nothing is fetched twice
+    out = backfill(ctx, "dummy_archive", now=NOW + pd.Timedelta("2D"))
+    assert out.ok and out.details["days_fetched"] == 2
+    assert files.coverage().end == pd.Timestamp("2026-06-11T23")
+    out = backfill(ctx, "dummy_archive", now=NOW + pd.Timedelta("2D"))
+    assert out.ok and "days_fetched" not in out.details
+    # without `start` the file begins with the archive
+    del forcing["dummy_archive"]["start"]
+    config = GlacierConfig.from_dict(_config(tmp_path, id="TEST-02", forcing=forcing))
+    paths = GlacierPaths(tmp_path, config.id)
+    paths.ensure(config)
+    ctx = GlacierContext(config, paths)
+    out = backfill(ctx, "dummy_archive", now=NOW)
+    assert out.ok and out.details["days_fetched"] == 7
+    assert ctx.files("dummy_archive").coverage().start == pd.Timestamp("2026-06-03")
+    # the live update has nothing to do for this role (and records nothing)
+    out = update_forcing(ctx, "dummy_archive", now=NOW)
+    assert (
+        out.state == "skipped" and "forcing:dummy_archive" not in ctx.status()["steps"]
+    )
+
+    # days the archive does not hold yet leave the step waiting, not failed
+    def not_yet(self, point, variables, t0, t1):
+        if pd.Timestamp(t1) > pd.Timestamp("2026-06-10"):
+            raise ForcingNotYetAvailable("no run after the window yet")
+        return dummies.DummySource.fetch_archive(self, point, variables, t0, t1)
+
+    monkeypatch_target = BackfillOnlySource
+    original = monkeypatch_target.fetch_archive
+    monkeypatch_target.fetch_archive = not_yet
+    try:
+        out = backfill(ctx, "dummy_archive", now=NOW + pd.Timedelta("2D"))
+    finally:
+        monkeypatch_target.fetch_archive = original
+    assert (
+        out.state == "waiting" and "not in the archive yet: 2026-06-10" in out.message
+    )
+    assert _step_state(ctx, "forcing:dummy_archive:backfill") == "waiting"
 
 
 def test_backfill_interval_and_errors(ctx, monkeypatch):

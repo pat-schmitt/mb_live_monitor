@@ -37,7 +37,7 @@ mblm setup hef.yml --data-dir /path/to/data --bands elevation_band_flowline.csv
 
 # the steps the crontab calls (see docs/operations.md)
 mblm forcing update   hef.yml icon_ogd --data-dir /path/to/data
-mblm forcing backfill hef.yml acinn_archive --data-dir /path/to/data
+mblm forcing backfill hef.yml era5 --data-dir /path/to/data
 mblm run daily        hef.yml --data-dir /path/to/data   # runs, figures, publish
 mblm status           hef.yml --data-dir /path/to/data
 ```

@@ -18,6 +18,10 @@ import xarray as xr
 
 from ..exceptions import DataFileError
 
+#: suffix of the integer flag variable that accompanies a filled variable
+#: (``tas`` -> ``tas_filled``); the file helpers recognise flagged data by it
+FLAG_SUFFIX = "_filled"
+
 TIME = "time"
 
 #: how to aggregate the accumulated canonical variables from hourly to daily

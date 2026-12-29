@@ -20,16 +20,16 @@ forcing:                    # keys are plugin names (mblm forcing list)
     schedule: ["03:00", "09:00", "15:00", "21:00"]   # UTC, 3 h after each run
     forecast_at: "03:00"    # fetch the multi-day forecast in this slot
     start: 2026-10-01       # first day the historical file should cover
-  acinn_archive:            # historical COSMO-1 / ICON-CH1 GRIB files at ACINN
-    role: backfill
-    schedule: ["04:30"]
+  era5:                     # reanalysis for the years before the live source;
+    role: backfill          # a source from another distribution (an archive of
+    schedule: ["04:30"]     # your own institute) is configured the same way
     backfill_interval_days: 7
     start: 2025-10-01
 
 runs:                       # computed runs: every (model, forcing) combination
   - {model: oggm,   forcing: icon_ogd}
   - {model: cosipy, forcing: icon_ogd}
-  - {model: oggm,   forcing: acinn_archive}
+  - {model: oggm,   forcing: era5}
   # imported run: finished output from another group, only visualized here
   # - model: glogem           # labels for directory and legend
   #   forcing: era5

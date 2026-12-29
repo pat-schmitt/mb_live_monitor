@@ -33,9 +33,12 @@ publication stay in the main environment. One cron entry and one lock
 per glacier as before.
 
 Plugins outside the package (a model or source from another repository)
-are loaded through the environment variable `MBLM_PLUGINS`, a
-comma-separated list of modules imported before any command runs; the
-cron environment file is the place to set it.
+are found through their entry points once their distribution is installed
+in the environment (`mblm forcing list` shows them); code that is not
+packaged is loaded through the environment variable `MBLM_PLUGINS`, a
+comma-separated list of modules imported before any command runs, set in
+the cron environment file. Their log messages go into the same log as
+the package's own.
 
 ## Schedules
 

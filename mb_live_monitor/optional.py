@@ -27,10 +27,6 @@ EXTRAS: dict[str, tuple[str, str]] = {
         "forcing source 'icon_ogd' (ICON-CH1 via MeteoSwiss OGD)",
         "environment/forcing-icon_ogd.yml",
     ),
-    "acinn_archive": (
-        "forcing source 'acinn_archive' (COSMO/ICON GRIB archive)",
-        "environment/forcing-acinn_archive.yml",
-    ),
     "era5": ("forcing source 'era5'", "environment/forcing-era5.yml"),
     "oggm": ("model 'oggm'", "environment/model-oggm.yml"),
     "cosipy": ("model 'cosipy'", "environment/model-cosipy.yml"),

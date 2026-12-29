@@ -27,3 +27,23 @@ def test_setup_logging_console_only():
     logger = setup_logging(None, level=logging.WARNING)
     assert len(logger.handlers) == 1
     assert logger.level == logging.WARNING
+
+
+def test_plugin_packages_log_like_the_package(tmp_path, monkeypatch):
+    import mb_live_monitor.monitoring.logging as module
+
+    monkeypatch.setattr(module, "plugin_packages", lambda: ["fake_plugin_pkg"])
+    log_file = tmp_path / "mblm.log"
+    logger = setup_logging(log_file, level="DEBUG")
+    plugin = logging.getLogger("fake_plugin_pkg")
+    assert plugin.handlers == logger.handlers and plugin.propagate is False
+    logging.getLogger("fake_plugin_pkg.source").info("hello from the plugin")
+    for handler in logger.handlers:
+        handler.flush()
+    assert "fake_plugin_pkg.source: hello from the plugin" in log_file.read_text()
+    # a second call replaces the handlers of the plugin logger as well
+    logger = setup_logging(None)
+    assert plugin.handlers == logger.handlers and len(plugin.handlers) == 1
+    for handler in plugin.handlers:
+        plugin.removeHandler(handler)
+    plugin.propagate = True

@@ -20,16 +20,16 @@ def test_example_config_loads(example_config_path, monkeypatch):
     monkeypatch.delenv("MBLM_HEALTHCHECK_URL", raising=False)
     config = GlacierConfig.from_yaml(example_config_path)
     assert config.id == "RGI60-11.00897"
-    assert set(config.forcing) == {"icon_ogd", "acinn_archive"}
+    assert set(config.forcing) == {"icon_ogd", "era5"}
     assert config.run_keys == [
         "oggm__icon_ogd",
         "cosipy__icon_ogd",
-        "oggm__acinn_archive",
+        "oggm__era5",
     ]
     assert config.live_forcing == ["icon_ogd"]
     assert config.forcing["icon_ogd"].schedule == ["03:00", "09:00", "15:00", "21:00"]
-    assert config.forcing["acinn_archive"].role == "backfill"
-    assert config.forcing["acinn_archive"].backfill_interval_days == 7
+    assert config.forcing["era5"].role == "backfill"
+    assert config.forcing["era5"].backfill_interval_days == 7
     # empty defaults become None
     assert config.output_dir is None
     assert config.healthcheck_url is None

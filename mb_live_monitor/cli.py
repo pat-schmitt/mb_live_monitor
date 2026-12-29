@@ -20,6 +20,7 @@ from .config import GlacierConfig
 from .exceptions import MBLMError
 from .monitoring.status import load_status, problems, summary
 from .paths import GlacierPaths, resolve_data_dir
+from .registry import load_external_plugins
 
 #: wrapper script shipped with the repository (used when installed editable)
 DEFAULT_WRAPPER = (
@@ -395,25 +396,6 @@ _COMMANDS = {
     ("figures", None): _cmd_figures,
     ("setup", None): _cmd_setup,
 }
-
-
-#: comma-separated modules to import before any command (plugins outside
-#: the package register themselves on import)
-PLUGINS_ENV = "MBLM_PLUGINS"
-
-
-def load_external_plugins() -> list[str]:
-    """Import the modules named in :data:`PLUGINS_ENV`; returns their names."""
-    import importlib
-    import os
-
-    names = [n.strip() for n in os.environ.get(PLUGINS_ENV, "").split(",") if n.strip()]
-    for name in names:
-        try:
-            importlib.import_module(name)
-        except ImportError as exc:
-            raise MBLMError(f"{PLUGINS_ENV}: cannot import {name!r}: {exc}") from exc
-    return names
 
 
 def main(argv: Sequence[str] | None = None) -> int:

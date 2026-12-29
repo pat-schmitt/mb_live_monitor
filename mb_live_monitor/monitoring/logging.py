@@ -7,6 +7,8 @@ import logging.handlers
 import time
 from pathlib import Path
 
+from ..registry import plugin_packages
+
 FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
@@ -20,28 +22,36 @@ def setup_logging(
 ) -> logging.Logger:
     """Configure the ``mb_live_monitor`` logger: console, plus a rotating file.
 
-    Calling it twice replaces the handlers instead of duplicating them, so it
-    is safe to call from tests and from every CLI invocation.
+    The top-level loggers of installed plugin packages
+    (:func:`~mb_live_monitor.registry.plugin_packages`) get the same
+    handlers and level, so a source or model from another distribution
+    logs like the package itself. Calling it twice replaces the handlers
+    instead of duplicating them, so it is safe to call from tests and from
+    every CLI invocation.
     """
-    logger = logging.getLogger("mb_live_monitor")
-    logger.setLevel(level)
-    for handler in list(logger.handlers):
-        logger.removeHandler(handler)
-        handler.close()
     formatter = logging.Formatter(FORMAT, DATE_FORMAT)
     formatter.converter = time.gmtime  # timestamps in UTC
-
-    console = logging.StreamHandler()
-    console.setFormatter(formatter)
-    logger.addHandler(console)
-
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
     if log_file is not None:
         log_file = Path(log_file)
         log_file.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.handlers.RotatingFileHandler(
-            log_file, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                log_file, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
+            )
         )
-        file_handler.setFormatter(formatter)
-        logger.addHandler(file_handler)
-    logger.propagate = False
+    for handler in handlers:
+        handler.setFormatter(formatter)
+
+    logger = logging.getLogger("mb_live_monitor")
+    for name in ["mb_live_monitor", *plugin_packages()]:
+        target = logging.getLogger(name)
+        target.setLevel(level)
+        for handler in list(target.handlers):
+            target.removeHandler(handler)
+            if target is logger:
+                handler.close()
+        for handler in handlers:
+            target.addHandler(handler)
+        target.propagate = False
     return logger

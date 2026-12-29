@@ -59,6 +59,78 @@ def test_update_historical_rejects_bad_data_before_writing(files):
     assert open_checked(files.historical).time.size == 24
 
 
+def test_update_historical_accepts_a_flagged_gap_and_keeps_integer_flags(files):
+    """A source may deliver a variable without a single value when every
+    hour is flagged as not fillable; the flags of a live piece without
+    flags become 'source', the run markers 'outside', and the daily file
+    carries the day's highest flag, all as integers."""
+    from mb_live_monitor.forcing.fill import MISSING, SOURCE, new_flag
+
+    files.update_historical(hourly("2026-06-01", 24))  # live piece, no flags
+    gap = hourly("2026-06-02", 24)
+    new_flag(gap, "tas")
+    new_flag(gap, "pr")
+    gap["pr"].values[:] = np.nan
+    gap["pr_filled"].values[:] = MISSING
+    gap["model"] = ("time", np.full(24, 2, dtype=np.int8))
+    gap["snw"] = ("time", np.full(24, 10.0))  # an extra with its own flag
+    new_flag(gap, "snw")
+    files.update_historical(gap)
+    ds = open_checked(files.historical)
+    for name in ("tas_filled", "pr_filled", "snw_filled", "model"):
+        assert ds[name].dtype == np.int8, name
+    assert set(ds["pr_filled"].values[:24]) == {SOURCE}
+    assert set(ds["pr_filled"].values[24:]) == {MISSING}
+    assert set(ds["snw_filled"].values[:24]) == {SOURCE}
+    assert set(ds["model"].values[:24]) == {0}
+    # without the flag an empty variable is refused
+    bare = hourly("2026-06-03", 24)
+    bare["pr"].values[:] = np.nan
+    with pytest.raises(ForcingError, match="all values are NaN"):
+        files.update_historical(bare)
+    daily = open_checked(files.write_daily()["historical"])
+    assert daily["pr_filled"].values.tolist() == [SOURCE, MISSING]
+    assert daily["pr_filled"].dtype == np.int8
+    assert daily["pr_filled"].attrs["cell_methods"].startswith("time: max")
+    assert daily["model"].values.tolist() == [0, 2]
+    assert np.isnan(daily["pr"].values[1]) and np.isfinite(daily["tas"].values[1])
+    # the flagged gap is a gap: reported, not handed to a model
+    assert files.missing_days("2026-06-01") == [pd.Timestamp("2026-06-02")]
+    assert files.gaps() == [(pd.Timestamp("2026-06-02"), pd.Timestamp("2026-06-02T23"))]
+    assert files.complete_until("2026-06-01") == pd.Timestamp("2026-06-01T23")
+    assert files.complete_until("2026-06-02T05") is None
+    with pytest.raises(ForcingError, match="missing values of \\['pr'\\]"):
+        files.load("historical", "2026-06-02", "2026-06-02T23")
+    with pytest.raises(ForcingError, match="missing values"):
+        files.load("historical", "2026-06-02", "2026-06-02", daily=True)
+    files.load("historical", "2026-06-01", "2026-06-01T23")
+    # a source without a live feed: the days up to `until` are missing too
+    assert files.missing_days("2026-06-01", until="2026-06-04T23") == [
+        pd.Timestamp("2026-06-02"),
+        pd.Timestamp("2026-06-03"),
+        pd.Timestamp("2026-06-04"),
+    ]
+
+
+def test_first_piece_may_be_a_flagged_gap(files):
+    """A file created from a chunk that is a flagged gap in one variable
+    stays readable and grows."""
+    from mb_live_monitor.forcing.fill import MISSING, new_flag
+
+    gap = hourly("2026-06-01", 24)
+    new_flag(gap, "pr")
+    gap["pr"].values[:] = np.nan
+    gap["pr_filled"].values[:] = MISSING
+    files.update_historical(gap)
+    assert files.coverage().end == pd.Timestamp("2026-06-01T23")
+    assert files.write_daily()["historical"].exists()
+    files.update_historical(hourly("2026-06-02", 24))
+    assert files.coverage().end == pd.Timestamp("2026-06-02T23")
+    assert files.missing_days("2026-06-01") == [pd.Timestamp("2026-06-01")]
+    assert files.complete_until("2026-06-02") == pd.Timestamp("2026-06-02T23")
+    assert files.load("historical", "2026-06-02", "2026-06-02T23").time.size == 24
+
+
 def test_replace_future_archives_and_prunes(files):
     assert not files.future.exists()
     for day in (1, 2, 3, 4):

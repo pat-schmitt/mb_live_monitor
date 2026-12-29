@@ -85,6 +85,12 @@ class ForcingSource(ABC):
         self.options: dict[str, Any] = dict(self.config.options)
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
 
+    @property
+    def archive_start(self) -> pd.Timestamp | None:
+        """First hour :meth:`fetch_archive` can provide; None when unknown.
+        The backfill does not ask for days before it."""
+        return None
+
     # ------------------------------------------------------------ interface
 
     @abstractmethod
@@ -136,16 +142,30 @@ class ForcingSource(ABC):
 
     @classmethod
     def check_output(
-        cls, ds: xr.Dataset, variables: Iterable[str], *, what: str = "fetched data"
+        cls,
+        ds: xr.Dataset,
+        variables: Iterable[str],
+        *,
+        what: str = "fetched data",
+        allow_all_nan: Iterable[str] = (),
     ) -> xr.Dataset:
         """Validate a dataset returned by a fetch method.
 
         Checks the time axis, presence of the requested canonical variables,
         the native time step and the plausible ranges; sets the canonical
-        attributes. Returns ``ds``.
+        attributes. Returns ``ds``. Variables in ``allow_all_nan`` may be
+        entirely missing in the window (a documented gap of the source).
         """
         names = canon.check_names(variables)
-        validate_timeseries(ds, required_vars=names, source=f"{cls.name}: {what}")
+        nan_ok = [n for n in names if n in set(allow_all_nan)]
+        absent = [n for n in nan_ok if n not in ds.data_vars]
+        if absent:
+            raise ForcingError(f"{cls.name}: {what} lacks variable(s) {absent}")
+        validate_timeseries(
+            ds,
+            required_vars=[n for n in names if n not in nan_ok],
+            source=f"{cls.name}: {what}",
+        )
         index = to_index(ds)
         if len(index) > 1:
             step = infer_step(index)
@@ -153,7 +173,7 @@ class ForcingSource(ABC):
                 raise ForcingError(
                     f"{cls.name}: {what} has time step {step}, expected {cls.time_step}"
                 )
-        problems = canon.check_ranges(ds, names)
+        problems = canon.check_ranges(ds, names, allow_all_nan=nan_ok)
         if problems:
             joined = "; ".join(problems)
             raise ForcingError(f"{cls.name}: {what} failed sanity checks: {joined}")

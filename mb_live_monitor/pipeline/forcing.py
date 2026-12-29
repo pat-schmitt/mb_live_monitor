@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from ..exceptions import ForcingError, MBLMError
+from ..exceptions import ForcingError, ForcingNotYetAvailable, MBLMError
 from ..io.timeseries import utc_now
 from .context import GlacierContext
 
@@ -95,6 +95,10 @@ def update_forcing(
     step = f"forcing:{source_name}"
     cfg = ctx.forcing_config(source_name)
     details: dict = {}
+    if cfg.role == "backfill":
+        # no live feed: the backfill step is the one that extends its file
+        logger.info("%s: role 'backfill', nothing to update live", source_name)
+        return ForcingOutcome(source_name, "skipped", "role 'backfill'")
     try:
         source = ctx.source(source_name)
         files = ctx.files(source_name)
@@ -171,12 +175,15 @@ def backfill(
     """Close the gaps of ``historical_climate.nc`` from the source's archive.
 
     Missing days (from ``start``, the source's configured ``start``, or the
-    first hour in the file) before today are fetched in contiguous ranges
-    with ``fetch_archive`` and merged; a range that fails is logged and the
-    others are still tried. The step is skipped when the configured
-    interval has not passed (unless ``force``). State: ``ok`` when no gap
-    remains, ``waiting`` when gaps remain but nothing failed, ``failed``
-    when a fetch raised.
+    first hour in the file, but not before the source's ``archive_start``)
+    before today are fetched in contiguous ranges with ``fetch_archive``
+    and merged; a range that fails is logged and the others are still
+    tried. For a source with role ``backfill`` (no live update extends its
+    file) the days up to yesterday count as missing too, so its file grows
+    with the archive. The step is skipped when the configured interval has
+    not passed (unless ``force``). State: ``ok`` when no gap remains,
+    ``waiting`` when gaps remain but nothing failed (including ranges the
+    source reported as not available yet), ``failed`` when a fetch raised.
     """
     now = pd.Timestamp(now) if now is not None else utc_now()
     step = f"forcing:{source_name}:backfill"
@@ -192,14 +199,36 @@ def backfill(
         files = ctx.files(source_name)
         first = pd.Timestamp(start) if start is not None else cfg.start
         first = pd.Timestamp(first) if first is not None else None
-        missing = [d for d in files.missing_days(first) if d < now.normalize()]
+        archive_start = source.archive_start
+        if first is None and cfg.role == "backfill" and archive_start is not None:
+            # no live update ever starts this file: begin with the archive
+            logger.info(
+                "%s: no start configured; the archive begins at %s",
+                source_name,
+                archive_start,
+            )
+            first = archive_start
+        if first is not None and archive_start is not None and first < archive_start:
+            logger.info(
+                "%s: start %s lies before the first hour of the archive (%s); "
+                "earlier days are not asked for",
+                source_name,
+                first.date(),
+                archive_start,
+            )
+            first = archive_start
+        step_td = pd.Timedelta(source.time_step)
+        # a source without a live feed is expected to reach yesterday
+        until = now.normalize() - step_td if cfg.role == "backfill" else None
+        today = now.normalize()
+        missing = [d for d in files.missing_days(first, until=until) if d < today]
         details["missing_days_before"] = len(missing)
         if not missing:
             ctx.record(step, "ok", details=details)
             return ForcingOutcome(source_name, "ok", "", details)
         point = source.grid_point(ctx.config.lat, ctx.config.lon)
-        step_td = pd.Timedelta(source.time_step)
         errors: list[str] = []
+        pending: list[str] = []
         fetched_days = 0
         for first_day, last_day in _ranges(missing):
             day = first_day
@@ -212,6 +241,15 @@ def backfill(
                     ds = source.fetch_archive(point, files.variables, day, t1)
                     files.update_historical(ds)
                     fetched_days += int((chunk_end - day) / pd.Timedelta("1D")) + 1
+                except ForcingNotYetAvailable as exc:
+                    logger.info(
+                        "%s: backfill %s..%s not available yet: %s",
+                        source_name,
+                        day.date(),
+                        chunk_end.date(),
+                        exc,
+                    )
+                    pending.append(f"{day.date()}..{chunk_end.date()}")
                 except MBLMError as exc:
                     logger.warning(
                         "%s: backfill %s..%s failed: %s",
@@ -223,7 +261,7 @@ def backfill(
                     errors.append(f"{day.date()}..{chunk_end.date()}: {exc}")
                 day = chunk_end + pd.Timedelta("1D")
         files.write_daily()
-        remaining = [d for d in files.missing_days(first) if d < now.normalize()]
+        remaining = [d for d in files.missing_days(first, until=until) if d < today]
         details.update(
             {"days_fetched": fetched_days, "missing_days_after": len(remaining)}
         )
@@ -232,7 +270,12 @@ def backfill(
             ctx.record(step, "failed", message=message, details=details)
             return ForcingOutcome(source_name, "failed", message, details)
         if remaining:
-            message = f"{len(remaining)} day(s) still missing (not in archive yet?)"
+            message = f"{len(remaining)} day(s) still missing"
+            message += (
+                f", not in the archive yet: {pending[0]}"
+                if pending
+                else " (not in archive yet?)"
+            )
             ctx.record(step, "waiting", message=message, details=details)
             return ForcingOutcome(source_name, "waiting", message, details)
         ctx.record(step, "ok", details=details)
