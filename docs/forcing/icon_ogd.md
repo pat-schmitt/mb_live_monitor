@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| Product | ICON-CH1-EPS control run (deterministic member), 1 km, hourly output; optionally ICON-CH2-EPS control run (2 km) |
+| Product | ICON-CH1-EPS control run (deterministic member), 1 km, hourly output; the forecast optionally continued with the ICON-CH2-EPS control run (2 km, 120 h) |
 | Provider | MeteoSwiss Open Government Data (OGD): STAC API `https://data.geo.admin.ch/api/stac/v1`, collection `ch.meteoschweiz.ogd-forecasting-icon-ch1` (`-icon-ch2`) |
-| Runs | ICON-CH1 every 3 h (00, 03, ..., 21 UTC), 33 h horizon; ICON-CH2 every 6 h, 120 h horizon. A run is uploaded field by field, usually complete about two hours after its reference time; every file stays on the storage for 24 h |
+| Runs | ICON-CH1 every 3 h (00, 03, ..., 21 UTC), 33 h horizon (the 03 UTC run is uploaded to 45 h; the source reads leads 0 to 33 of every run); ICON-CH2 every 6 h (00, 06, 12, 18 UTC), 120 h horizon. A run is uploaded field by field: ICON-CH1 from about 1:15 h after its reference time, complete after about 2 h; ICON-CH2 from about 2 h, complete after about 3 h. Every file stays on the storage for 24 h after its upload, so an old run loses its first leads first |
 | Default schedule | 8 updates a day at 02:30, 05:30, ..., 23:30 UTC (run + 2:30); forecast in the `forecast_at` slot |
 | Point extraction | one grid cell, read with HTTP range requests straight from the GRIB2 files (no download of whole fields); the cell is the nearest centre of the native ICON grid |
 | Install | nothing beyond the base environment; `environment/forcing-icon_ogd.yml` adds ecCodes as an optional fallback decoder |
@@ -37,8 +37,10 @@ variable records it per hour.
 | `clt` (%) | `CLCT` | clipped to 0 to 100 |
 
 The extras `snw` (`W_SNOW`, kg m-2, the model's snow water equivalent),
-`lead` (hours) and `model_height` (the cell's surface height, m) are
-added by default (`extras: false` turns them off). An extra never
+`lead` (hours), `model` (the collection the hour comes from: 1 ICON-CH1,
+2 ICON-CH2, 0 an hour the source did not deliver) and `model_height` (the
+cell's surface height, m) are added by default (`extras: false` turns
+them off). An extra never
 decides whether an hour is delivered: when its field is missing on the
 storage the hour keeps its canonical variables and the extra is missing
 with flag 4. Every canonical variable and `snw` come with a flag
@@ -47,8 +49,60 @@ the pipeline sets 2 when an hour is taken from a stored forecast (next
 section). The same names and units as the archive-based sources, so a
 monitor can switch between them.
 
+## The forecast
+
 The forecast (`fetch_forecast`) is the whole horizon of the newest run
-whose files are complete from lead 0 on, cut to the requested horizon.
+whose files are complete from lead 0 on, cut to the requested horizon
+(five days by default). With ICON-CH1 that is 33 h, which gives a daily
+model little more than the rest of the current day. The option
+`forecast_collection: icon-ch2` continues it with the ICON-CH2 control
+run, whose horizon is 120 h:
+
+* The live update and the outage repair stay on ICON-CH1; ICON-CH2 is
+  read for the forecast only.
+* The forecast is the ICON-CH1 run as far as it reaches, followed by the
+  hours of the newest ICON-CH2 run after it (about 85 hours). Only those
+  hours are read, and only they have to be complete; of several runs the
+  newest that reaches the horizon wins, else the one reaching furthest.
+  `model` records the collection per hour, `lead` the lead within its
+  run.
+* The ICON-CH2 grid is coarser (about 2 km), so its nearest cell is
+  another one at another height. Its values are moved to the reference
+  height of the ICON-CH1 cell with the standard gradients
+  (`adjust_heights`), so the series stay comparable across the seam; a
+  small jump in the other variables remains, because a 2 km cell sees
+  different terrain. `forecast_cell_index` pins the ICON-CH2 cell.
+  The ICON-CH2 grid and cell are cached under `cache/icon-ch2/`, checked
+  and renewed like the ICON-CH1 ones.
+* Without a usable ICON-CH2 run (collection unreachable, no run that
+  serves the hour right after the ICON-CH1 forecast, that hour not
+  readable) the forecast is the ICON-CH1 run alone, with a warning.
+  Without a usable ICON-CH1 run it is the ICON-CH2 run alone (a warning
+  as well). Only both missing fail the forecast; a reduced forecast is
+  `ok` in the status with the message "reduced forecast: ..." and the
+  reason in the file attribute `forecast_warning`.
+* Each part ends at its first hour that could not be read, and the
+  ICON-CH2 part has to start right after the ICON-CH1 part, so a forecast
+  never has a hole (a model cannot run across one).
+* The outage fallback of the pipeline (next section) takes its hours from
+  the stored forecast files, so with ICON-CH2 it bridges up to five days
+  instead of 33 h; the `model` of a bridged hour tells which collection
+  predicted it.
+
+The global attributes of the forecast file name both parts:
+`forecast_collection`, `forecast_runs`, `forecast_grid_uuid`,
+`forecast_cell_height`, and `runs` lists the run of each collection.
+
+Timing: an ICON-CH2 run is complete about three hours after its
+reference time, an ICON-CH1 run about two. A `forecast_at` of `02:30`
+therefore pairs the 00 UTC ICON-CH1 run with the ICON-CH2 run of 18 UTC
+the day before; `05:30` pairs the 03 UTC ICON-CH1 run with the
+00 UTC ICON-CH2 run. The daily model run should follow the forecast
+slot (`daily_run_at`, by default 30 min after the earliest update), so
+that the published forecast is the fresh one; leave it an hour, since
+the update of that slot reads the live hours and both forecast parts,
+each within its own `time_budget`, and the cron jobs of a glacier do
+not overlap (a daily run due while the update still runs is skipped).
 
 ## Outage handling
 
@@ -86,15 +140,6 @@ Three layers, from the source outwards:
    as missing). While a run is still being uploaded, the forecast is
    taken from the previous complete run rather than cut short.
 
-The forecast is as long as the collection's horizon: 33 h with ICON-CH1,
-which gives a daily model little more than the rest of the current day.
-A longer forecast is available today through a second source entry with
-`collection: icon-ch2` (120 h; own file and own grid cell). Mixing the
-two inside one entry (history and outage repair from ICON-CH1, the
-forecast extended with the newest ICON-CH2 run beyond the 33 h, adjusted
-to the ICON-CH1 cell height and recorded per hour in `model`) is planned
-as a follow-up.
-
 Why eight updates a day: the storage keeps a run for 24 h only, so a
 day of outage loses data for good; frequent, cheap updates keep the file
 within three hours of real time, keep the lead hours short and leave
@@ -102,11 +147,13 @@ seven more chances a day to repair a missed one. One update reads one
 cell from a few dozen files (two range requests each, a few kB; about 10
 files for `tas` and `pr`, about 60 for the full set of variables with
 the extras) and takes seconds; the 33 h forecast in the `forecast_at`
-slot reads up to about 440 files, a minute or two. The reads run in
-parallel (`workers`); when the storage is down the fetch gives up after
-one pass instead of retrying file by file, and `time_budget` (15 min)
-caps the reads of one fetch (the live fetch and the forecast fetch each)
-so that a hanging storage cannot hold the glacier's lock for hours; the
+slot reads up to about 440 files, a minute or two, and the ICON-CH2
+continuation about 85 hours more (about 170 files for `tas` and `pr`, up
+to about 1100 for the full set). The reads run in parallel (`workers`);
+when the storage is down the fetch gives up after one pass instead of
+retrying file by file, and `time_budget` (15 min) caps the reads of one
+fetch (the live fetch, the forecast fetch and its continuation each) so
+that a hanging storage cannot hold the glacier's lock for hours; the
 reads run hour by hour, so a fetch cut short still delivers its first
 hours complete.
 
@@ -161,11 +208,13 @@ requests. In both cases the downloaded file is removed again.
 | Option | Default | Meaning |
 |---|---|---|
 | `collection` | `icon-ch1` | `icon-ch1` or `icon-ch2` |
+| `forecast_collection` | none | collection that continues the forecast beyond the own horizon (`icon-ch2` on an `icon-ch1` source) |
+| `forecast_cell_index` | nearest centre | index of the cell in the forecast collection's grid |
 | `cell_index` | nearest centre | index of the native cell to use |
 | `reference_height` | height of the first selected cell | height (m) the series are adjusted to |
 | `adjust_heights` | `true` | move the series to the reference height when the cell's height differs |
 | `lookback_hours` | 24 | hours fetched by `fetch_latest` when the file does not exist yet |
-| `extras` | `true` | add `snw`, `lead` and `model_height` |
+| `extras` | `true` | add `snw`, `lead`, `model` and `model_height` |
 | `workers` | 8 | parallel range requests |
 | `timeout` | 60 | seconds per request (connect: 10 s for the file reads) |
 | `time_budget` | 900 | seconds for all file reads of one fetch; later reads are skipped |
@@ -189,6 +238,9 @@ forcing/icon_ogd/
     grid_<uuid8>.nc            cell centres and heights of a grid (CLAT, CLON, HSURF)
     point.json                 the selected cell
     download_*.grib2           whole files while they are decoded (transient)
+    icon-ch2/                  the same for the forecast collection, if one is set
+      grid_<uuid8>.nc
+      point.json
 ```
 
 The global attributes of the hourly file name the collection, the

@@ -18,13 +18,16 @@ elevation_bands:
 forcing:                    # keys are plugin names (mblm forcing list)
   icon_ogd:                 # ICON-CH1 via MeteoSwiss OGD, a run every 3 h
     # schedule: default, 2:30 h after each run (02:30, 05:30, ..., 23:30 UTC)
-    forecast_at: "02:30"    # fetch the 33 h forecast in this slot
+    forecast_at: "05:30"    # fetch the forecast in this slot: the 03 UTC ICON-CH1 run
+                            # and the 00 UTC ICON-CH2 run are complete by then
     # no start: the source has no archive, its file (and the runs driven
     # by it) begins with the first live update; a start before that would
     # leave the runs waiting for days no one can deliver
-    # options: {cell_index: 580035}   # pin a cell instead of the nearest centre
-    #                                 # (index in the grid of late 2026, a cell
-    #                                 # on the glacier tongue; check cache/point.json)
+    options:
+      forecast_collection: icon-ch2   # ICON-CH1 continued with ICON-CH2 (5 days)
+      # cell_index: 580035            # pin a cell instead of the nearest centre
+      #                               # (index in the grid of late 2026, a cell on the
+      #                               # glacier tongue; check cache/point.json)
   era5:                     # reanalysis for the years before the live source;
     role: backfill          # a source from another distribution (an archive of
     schedule: ["04:30"]     # your own institute) is configured the same way
@@ -53,7 +56,8 @@ retention:
 #   recent_days: 90
 #   plotlyjs: cdn                # or inline for offline pages
 
-# daily_run_at: "03:30"     # UTC; default: 30 min after the first live update
+daily_run_at: "06:30"       # UTC, an hour after the forecast slot (its update may take
+                            # a while); default: 30 min after the first live update
 
 output_dir: ${MBLM_OUTPUT_DIR:-}            # publish target (web folder); empty: figures stay in <data_dir>/<id>/figures
 healthcheck_url: ${MBLM_HEALTHCHECK_URL:-}  # empty: no health check pings

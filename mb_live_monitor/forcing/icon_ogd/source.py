@@ -7,7 +7,9 @@ lead ``h - run``, accumulated and averaged ones de-accumulated from the
 leads ``h - run`` and ``h - run + 1`` and labelled at the interval start.
 A run that is not complete yet, or no longer on the storage, is skipped
 for the hours it cannot serve; the previous run takes them with a longer
-lead. The forecast is the whole horizon of the newest complete run.
+lead. The forecast is the whole horizon of the newest complete run,
+optionally continued with the newest complete run of a second collection
+with a longer horizon (``forecast_collection``: ICON-CH2 after ICON-CH1).
 """
 
 from __future__ import annotations
@@ -24,9 +26,10 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from ...config import ForcingConfig
 from ...exceptions import ForcingError
 from ...io.atomic import write_json
-from ...io.timeseries import TIME, utc_now
+from ...io.timeseries import TIME, to_index, utc_now
 from ..base import ForcingSource, GridPoint
 from ..fill import FLAG_ATTRS, MISSING, flag_name
 from ..height import adjust_to_height, hurs_from_dewpoint
@@ -70,6 +73,27 @@ INTERVAL_KINDS = frozenset({"accum", "avg"})
 HOUR = pd.Timedelta("1h")
 #: the clock of the time budget (a module attribute so that tests can move it)
 _clock = time.monotonic
+#: code of the collection an hour comes from (the ``model`` variable; 0 is
+#: an hour the source did not deliver, see ``fill.INSERTED_FLAGS``)
+MODEL_CODES: dict[str, int] = {"icon-ch1": 1, "icon-ch2": 2}
+MODEL_ATTRS = {
+    "long_name": (
+        "collection the hour comes from (0: not from this source, or written "
+        "before the variable existed)"
+    ),
+    "flag_values": np.array([0, *MODEL_CODES.values()], dtype=np.int8),
+    "flag_meanings": "none " + " ".join(MODEL_CODES),
+}
+#: options a forecast collection inherits from the source
+_SHARED_OPTIONS = (
+    "adjust_heights",
+    "workers",
+    "extras",
+    "timeout",
+    "time_budget",
+    "method",
+    "api_url",
+)
 
 Key = tuple[str, pd.Timestamp, int]  # (OGD field, run, lead)
 
@@ -197,6 +221,18 @@ class IconOgdSource(ForcingSource):
     ``collection``
         ``icon-ch1`` (default; 1 km, runs every 3 h, 33 h) or ``icon-ch2``
         (2 km, every 6 h, 120 h).
+    ``forecast_collection``
+        Collection that continues the forecast beyond the own horizon
+        (default: none). ``icon-ch2`` on an ``icon-ch1`` source: the
+        forecast is the ICON-CH1 run as far as it reaches, followed by the
+        hours of the newest complete ICON-CH2 run (up to 120 h); the
+        ICON-CH2 values are read at the nearest cell of that grid, moved to
+        the reference height of the ICON-CH1 cell, and ``model`` records
+        the collection per hour. Without a usable ICON-CH2 run the forecast
+        is the ICON-CH1 run alone; without a usable ICON-CH1 run it is the
+        ICON-CH2 run alone. The live update never reads ICON-CH2.
+    ``forecast_cell_index``
+        Pin the cell of the forecast collection (default: nearest centre).
     ``cell_index``
         Pin a grid cell instead of taking the nearest centre (an integer
         index into the native grid; it must belong to the current grid).
@@ -212,7 +248,7 @@ class IconOgdSource(ForcingSource):
         Parallel HTTP requests (default 8).
     ``extras``
         Keep the non-canonical variables snow water equivalent ``snw``,
-        ``lead`` and ``model_height`` (default true).
+        ``lead``, ``model`` and ``model_height`` (default true).
     ``timeout``
         Seconds per HTTP request (default 60).
     ``method``
@@ -238,6 +274,8 @@ class IconOgdSource(ForcingSource):
     known_options = frozenset(
         {
             "collection",
+            "forecast_collection",
+            "forecast_cell_index",
             "cell_index",
             "reference_height",
             "adjust_heights",
@@ -271,9 +309,39 @@ class IconOgdSource(ForcingSource):
         self.time_budget = self.float_option(
             "time_budget", 900.0, minimum=0, exclusive=True
         )
+        self.forecast_collection = self.str_option(
+            "forecast_collection", self.collection, choices=RUN_HOURS
+        )
+        self.forecast_cell_index = (
+            self.int_option("forecast_cell_index", 0, minimum=0)
+            if self.options.get("forecast_cell_index") is not None
+            else None
+        )
+        if (
+            self.forecast_cell_index is not None
+            and self.forecast_collection == self.collection
+        ):
+            logger.warning(
+                "%s: forecast_cell_index is ignored without a forecast_collection "
+                "other than %s",
+                self.name,
+                self.collection,
+            )
+        if (
+            self.forecast_collection != self.collection
+            and RUN_HOURS[self.forecast_collection][1] <= self.max_lead
+        ):
+            raise ForcingError(
+                f"option 'forecast_collection' {self.forecast_collection!r} reaches "
+                f"no further than {self.collection!r} "
+                f"({RUN_HOURS[self.forecast_collection][1]} h vs {self.max_lead} h): "
+                "it cannot continue the forecast"
+            )
         self._client: OgdClient | None = None
         self._reader: grib2.RangeReader | None = None
         self._point: _Point | None = None
+        self._replaced: set[int] = set()  # cell indices left behind by grid changes
+        self._extension: IconOgdSource | None = None
 
     # -------------------------------------------------------------- plumbing
 
@@ -314,6 +382,28 @@ class IconOgdSource(ForcingSource):
 
     def _now(self) -> pd.Timestamp:
         return utc_now()
+
+    @property
+    def extension(self) -> IconOgdSource | None:
+        """The source of ``forecast_collection`` (None when the forecast is
+        not extended): the same class on the other collection, with its own
+        cache directory (``cache/<collection>/``: grid files and cell), the
+        shared HTTP options and the same clock."""
+        if self.forecast_collection == self.collection:
+            return None
+        if self._extension is None:
+            options = {k: v for k, v in self.options.items() if k in _SHARED_OPTIONS}
+            options["collection"] = self.forecast_collection
+            if self.forecast_cell_index is not None:
+                options["cell_index"] = self.forecast_cell_index
+            ext = IconOgdSource(
+                ForcingConfig(options=options),
+                cache_dir=self.cache / self.forecast_collection,
+            )
+            ext.name = f"{self.name}[{self.forecast_collection}]"
+            ext._now = lambda: self._now()  # follows a clock patched later
+            self._extension = ext
+        return self._extension
 
     # ------------------------------------------------------------ grid point
 
@@ -486,7 +576,11 @@ class IconOgdSource(ForcingSource):
     def _point_for(self, point: GridPoint) -> _Point:
         """The cached record behind ``point`` (re-created when the cache is
         missing, e.g. a point from another process)."""
-        if self._point is not None and self._point.index == point.index:
+        if self._point is not None and (
+            self._point.index == point.index or point.index in self._replaced
+        ):
+            # the second case: ``point`` from before a grid change noticed in
+            # this instance, whose cell the current record replaced
             return self._point
         cached = self._load_point()
         if cached is not None and cached.index == point.index:
@@ -495,6 +589,22 @@ class IconOgdSource(ForcingSource):
         raise ForcingError(
             "grid point was not selected by this source; call grid_point"
         )
+
+    def grid_point_at_reference(
+        self, lat: float, lon: float, reference_height: float
+    ) -> GridPoint:
+        """:meth:`grid_point`, with the series adjusted to a given reference
+        height (that of another collection's cell) instead of the own
+        first cell's height."""
+        self.options["reference_height"] = float(reference_height)
+        point = self.grid_point(lat, lon)
+        record = self._point_for(point)
+        if abs(record.reference_height - float(reference_height)) >= 0.01:
+            # a cached choice from before the reference changed
+            record.reference_height = float(reference_height)
+            self._save_point(record)
+            point = record.as_grid_point()
+        return point
 
     # ---------------------------------------------------------------- fields
 
@@ -769,6 +879,11 @@ class IconOgdSource(ForcingSource):
             ds["lead"].attrs.update(
                 long_name="lead hour of the run the hour was taken from", units="h"
             )
+            ds["model"] = (
+                TIME,
+                np.full(index.size, MODEL_CODES[self.collection], dtype=np.int8),
+            )
+            ds["model"].attrs.update(MODEL_ATTRS)
             ds["model_height"] = (
                 TIME,
                 np.full(index.size, record.cell_height, dtype="float32"),
@@ -848,6 +963,7 @@ class IconOgdSource(ForcingSource):
             if grid.uuid == record.grid_uuid:
                 raise  # the constants still show the old grid: nothing to select
             new_point = self._select(grid, record.lat, record.lon, record)
+            self._replaced.add(record.index)  # a caller may still hold the old point
             return self._assemble(new_point, names, assignment, hrefs)
 
     # ------------------------------------------------------------- interface
@@ -901,8 +1017,159 @@ class IconOgdSource(ForcingSource):
         *,
         horizon: pd.Timedelta | str = "5D",
     ) -> xr.Dataset:
+        """The newest complete run of the collection, continued with the
+        newest complete run of ``forecast_collection`` when one is set.
+
+        Either part may be missing: without a usable run of the own
+        collection the forecast is the other collection's run alone (a
+        warning), without one of the forecast collection it is the own run
+        alone (a warning); only both missing is an error. A forecast with
+        a part missing carries the reason in its attribute
+        ``forecast_warning``. Each part ends at its first hour that could
+        not be read, so the forecast never has a hole.
+        """
         names = self.check_variables(variables)
         horizon_h = int(pd.Timedelta(horizon) / HOUR)
+        ext = self.extension
+        # the target and the reference height for the continuation, taken
+        # before the own fetch: a grid change noticed in it selects a new
+        # cell, after which ``point`` no longer names the current record
+        record = self._point_for(point) if ext is not None else None
+        own: xr.Dataset | None
+        own_error: ForcingError | None = None
+        try:
+            own = self._own_forecast(point, names, horizon_h)
+        except ForcingError as exc:
+            if ext is None:
+                raise
+            logger.warning(
+                "%s: no forecast of %s (%s); trying %s alone",
+                self.name,
+                self.collection,
+                exc,
+                ext.collection,
+            )
+            own, own_error = None, exc
+        if ext is None or record is None:
+            return own
+        after = pd.Timestamp(own[TIME].values[-1]) if own is not None else None
+        until = (
+            pd.Timestamp(own[TIME].values[0]) + horizon_h * HOUR
+            if own is not None
+            else None
+        )
+        if after is not None and after + HOUR >= until:
+            logger.info(
+                "%s: the %s run covers the horizon of %d h; %s not read",
+                self.name,
+                self.collection,
+                horizon_h,
+                ext.collection,
+            )
+            return own
+        try:
+            more = ext._extension_forecast(
+                record.lat,
+                record.lon,
+                names,
+                reference_height=record.reference_height,
+                after=after,
+                until=until,
+                horizon_h=horizon_h,
+            )
+        except (ForcingError, OSError) as exc:
+            # OSError: the second cache directory (grid file, cell) could not
+            # be written; the own part is still a forecast
+            if own is None:
+                raise ForcingError(
+                    f"no forecast: {self.collection}: {own_error}; "
+                    f"{ext.collection}: {exc}"
+                ) from exc
+            logger.warning(
+                "%s: forecast not continued with %s: %s", self.name, ext.collection, exc
+            )
+            own.attrs["forecast_warning"] = (
+                f"not continued with {ext.collection}: {exc}"
+            )
+            return own
+        ds = self._splice(own, more, names)
+        if own is None:
+            ds.attrs["forecast_warning"] = (
+                f"from {ext.collection} alone; {self.collection}: {own_error}"
+            )
+        return ds
+
+    def _own_forecast(
+        self, point: GridPoint, names: list[str], horizon_h: int
+    ) -> xr.Dataset:
+        """The whole horizon of the newest complete run (at most
+        ``horizon_h`` hours), without holes."""
+        run, hours, hrefs = self._forecast_run(names, horizon_h=horizon_h)
+        if horizon_h < self.max_lead:
+            logger.info("%s: forecast cut at %d h (horizon)", self.name, horizon_h)
+        ds = self._fetch(point, names, dict.fromkeys(hours, run), hrefs)
+        ds = self._contiguous(ds)
+        logger.info(
+            "%s: forecast of %d hour(s) from run %s (to %s)",
+            self.name,
+            ds[TIME].size,
+            run.strftime("%Y-%m-%dT%H:%MZ"),
+            str(ds[TIME].values[-1])[:16],
+        )
+        return ds
+
+    def _extension_forecast(
+        self,
+        lat: float,
+        lon: float,
+        names: list[str],
+        *,
+        reference_height: float,
+        after: pd.Timestamp | None,
+        until: pd.Timestamp | None,
+        horizon_h: int,
+    ) -> xr.Dataset:
+        """The hours of this collection's newest complete run after
+        ``after`` (and up to ``until``), at the cell nearest to ``lat, lon``
+        adjusted to ``reference_height``. The first hour after ``after``
+        has to be there (listed and readable): a continuation that starts
+        later would leave a hole."""
+        point = self.grid_point_at_reference(lat, lon, reference_height)
+        run, hours, hrefs = self._forecast_run(
+            names, horizon_h=horizon_h, until=until, after=after
+        )
+        ds = self._contiguous(
+            self._fetch(point, names, dict.fromkeys(hours, run), hrefs)
+        )
+        if after is not None and pd.Timestamp(ds[TIME].values[0]) != after + HOUR:
+            raise ForcingError(
+                f"run {run:%Y-%m-%dT%H:%MZ}: the hour after the other collection's "
+                f"forecast ({after + HOUR}) could not be read; the forecast would "
+                "have a hole"
+            )
+        return ds
+
+    def _forecast_run(
+        self,
+        names: list[str],
+        *,
+        horizon_h: int,
+        until: pd.Timestamp | None = None,
+        after: pd.Timestamp | None = None,
+    ) -> tuple[pd.Timestamp, list[pd.Timestamp], dict[Key, str]]:
+        """The run to read for the forecast and its hours.
+
+        The hours of a run are the contiguous leads every required field
+        has, from lead 0 (or from the hour after ``after``) to the target:
+        ``horizon_h`` hours after the run, or the hours up to ``until``,
+        capped at the collection's horizon. The newest run that reaches the
+        target wins; when none does, the run that reaches furthest (the
+        newest of equals), so that a run still being uploaded does not
+        replace a complete older one. With ``after`` only runs that can
+        serve the hour right after it count (a later start would leave a
+        hole), and a run needs more hours than the run interval without
+        ``after``, at least one with it.
+        """
         required = self._fields_for(names)
         fields = required + self._extra_fields(required)
         now = self._now().floor("h")
@@ -911,12 +1178,21 @@ class IconOgdSource(ForcingSource):
         since = _floor_run(now, self.run_step) - pd.Timedelta(hours=4 * self.run_step)
         available, hrefs = self._available(fields, since)
         runs = sorted({run for f in required for run, _ in available[f]}, reverse=True)
-        target = min(self.max_lead, horizon_h)
         candidates: list[tuple[pd.Timestamp, list[pd.Timestamp]]] = []
+        unusable: list[str] = []  # why a run cannot continue after ``after``
         for run in runs:
-            # the leads every required field has, contiguous from 0
+            if after is not None and run > after + HOUR:
+                # starts after the hour it would have to serve
+                unusable.append(f"{run:%Y-%m-%dT%H:%MZ} starts after it")
+                continue
+            first = 0 if after is None else max(0, int((after + HOUR - run) / HOUR))
+            target = min(
+                self.max_lead,
+                horizon_h if until is None else int((until - run) / HOUR),
+            )
+            # the leads every required field has, contiguous from ``first``
             hours = []
-            for lead in range(0, target + 1):
+            for lead in range(first, max(target, first - 1) + 1):
                 ok = all(
                     (run, lead + 1) in available[f]
                     and (lead == 0 or (run, lead) in available[f])
@@ -927,27 +1203,120 @@ class IconOgdSource(ForcingSource):
                 if not ok:
                     break
                 hours.append(run + lead * HOUR)
-            if len(hours) > self.run_step:
+            if len(hours) > (self.run_step if after is None else 0):
                 candidates.append((run, hours))
-            if len(hours) >= target:
+            elif after is not None:
+                unusable.append(
+                    f"{run:%Y-%m-%dT%H:%MZ} ends before it (or lacks the hour after)"
+                )
+            # the collection's last lead serves no hour of an interval field
+            reaches = target - first + 1 - self._interval_cut(required, target)
+            if hours and len(hours) >= reaches:
                 break  # the newest run that reaches the target wins
         if not candidates:
+            if after is not None and unusable:
+                raise ForcingError(
+                    f"no run of {self.collection} continues the forecast after "
+                    f"{after}: {'; '.join(unusable)}; it would have a hole"
+                )
             raise ForcingError(
-                f"no complete run on the storage since {since} "
-                f"(runs found: {len(runs)})"
+                f"no complete run of {self.collection} on the storage since "
+                f"{since} (runs found: {len(runs)})"
             )
-        # a newer run still being uploaded must not replace a longer older one
-        run, hours = max(candidates, key=lambda c: (len(c[1]), c[0]))
-        if len(hours) <= target:
+        # the run reaching furthest wins (the newest of equals): a newer run
+        # still being uploaded must not replace a complete older one
+        run, hours = max(candidates, key=lambda c: (c[1][-1], c[0]))
+        reach = min(
+            self.max_lead, horizon_h if until is None else int((until - run) / HOUR)
+        )
+        reach -= self._interval_cut(required, reach)
+        if hours[-1] < run + reach * HOUR:
             logger.info(
                 "%s: run %s is complete to lead %d only",
                 self.name,
-                run,
-                len(hours) - 1,
+                run.strftime("%Y-%m-%dT%H:%MZ"),
+                int((hours[-1] - run) / HOUR),
             )
-        if horizon_h < self.max_lead:
-            logger.info("%s: forecast cut at %d h (horizon)", self.name, horizon_h)
-        return self._fetch(point, names, dict.fromkeys(hours, run), hrefs)
+        return run, hours, hrefs
+
+    def _interval_cut(self, fields: list[str], target: int) -> int:
+        """1 when a run cannot serve the hour of lead ``target`` for an
+        interval field among ``fields`` (the hour needs the next lead, which
+        the collection's last lead does not have), else 0."""
+        has_interval = any(KINDS[f] in INTERVAL_KINDS for f in fields)
+        return 1 if has_interval and target >= self.max_lead else 0
+
+    def _contiguous(self, ds: xr.Dataset) -> xr.Dataset:
+        """``ds`` up to its first hole: a forecast with a missing hour is
+        of no use to a model beyond that hour."""
+        index = to_index(ds)
+        steps = np.diff(index.values) / np.timedelta64(1, "h")
+        holes = np.nonzero(steps != 1.0)[0]
+        if holes.size == 0:
+            return ds
+        cut = int(holes[0]) + 1
+        logger.warning(
+            "%s: forecast cut at %s (the hour after it could not be read; %d "
+            "hour(s) dropped)",
+            self.name,
+            index[cut - 1],
+            index.size - cut,
+        )
+        return ds.isel({TIME: slice(0, cut)})
+
+    def _splice(
+        self, own: xr.Dataset | None, more: xr.Dataset, names: list[str]
+    ) -> xr.Dataset:
+        """``own`` followed by ``more`` (already restricted to the hours
+        after ``own``); the attributes name both parts."""
+        ext = self.extension
+        assert ext is not None
+        if own is None:
+            ds = more
+            logger.warning(
+                "%s: forecast from %s alone (%d hour(s) from run %s)",
+                self.name,
+                ext.collection,
+                more[TIME].size,
+                more.attrs.get("runs", "?"),
+            )
+        else:
+            ds = xr.concat([own, more], dim=TIME, data_vars="all", join="outer")
+            ds.attrs = dict(own.attrs)
+            # concat turns integer columns one part lacks into floats
+            for name in list(ds.data_vars):
+                for part in (own, more):
+                    if name in part.data_vars and np.issubdtype(
+                        part[name].dtype, np.integer
+                    ):
+                        attrs = dict(ds[name].attrs)
+                        ds[name] = ds[name].fillna(0).astype(part[name].dtype)
+                        ds[name].attrs = attrs
+                        break
+            logger.info(
+                "%s: forecast of %d hour(s) from %s continued with %d hour(s) "
+                "from %s (run %s)",
+                self.name,
+                own[TIME].size,
+                self.collection,
+                more[TIME].size,
+                ext.collection,
+                more.attrs.get("runs", "?"),
+            )
+        ds.attrs["forecast_collection"] = ext.collection
+        ds.attrs["forecast_runs"] = more.attrs.get("runs", "")
+        ds.attrs["forecast_grid_uuid"] = more.attrs.get("grid_uuid", "")
+        if "cell_height" in more.attrs:
+            ds.attrs["forecast_cell_height"] = float(more.attrs["cell_height"])
+        ds.attrs["runs"] = ", ".join(
+            part
+            for part in (
+                f"{own.attrs.get('runs', '')} ({self.collection})" if own else "",
+                f"{more.attrs.get('runs', '')} ({ext.collection})",
+            )
+            if part
+        )
+        return self.check_output(ds, names, gaps_ok=True)
 
     def fetch_archive(self, point, variables, t0, t1) -> xr.Dataset:
         raise ForcingError(

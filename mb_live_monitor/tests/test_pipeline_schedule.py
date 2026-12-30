@@ -41,7 +41,7 @@ def test_render_glacier(example_config_path, monkeypatch):
     backfill = [ln for ln in lines if "forcing backfill" in ln]
     assert len(backfill) == 1 and "every 7 day" in backfill[0]
     daily = [ln for ln in lines if "run daily /etc/mblm/hef.yml" in ln]
-    assert len(daily) == 1 and daily[0].startswith("0 3 * * *")
+    assert len(daily) == 1 and daily[0].startswith("30 6 * * *")  # daily_run_at
     assert all(
         "RGI60-11.00897 " in ln
         and ">> /data/mblm/RGI60-11.00897/logs/cron.log 2>&1" in ln

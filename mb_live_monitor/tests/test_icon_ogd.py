@@ -26,6 +26,7 @@ from mb_live_monitor.forcing.registry import get_source
 from mb_live_monitor.tests import icon_ogd_fixtures as fx
 
 T = pd.Timestamp
+HOUR = pd.Timedelta("1h")
 RUN0, RUN3, RUN6 = T("2026-12-29T00:00"), T("2026-12-29T03:00"), T("2026-12-29T06:00")
 N = fx.N_SIDE * fx.N_SIDE
 TARGET = (46.7985, 10.7605)  # between the centres; nearest is cell 7 (46.80/10.76)
@@ -691,6 +692,526 @@ def test_grid_cache_and_native_grid(tmp_path):
         NativeGrid.from_grib(buf[: grib2.split_messages(buf)[2][0]], "icon-ch1")
 
 
+# ------------------------------------------------- forecast collection (CH2)
+
+FEW = ("T_2M", "TOT_PREC", "W_SNOW")  # enough for tas, pr and snw
+CH2_RUN = T("2026-12-29T00:00")
+
+
+def _mixed(server, tmp_path, *, now="2026-12-29T05:30", **options) -> IconOgdSource:
+    return _source(server, tmp_path, now=now, forecast_collection="icon-ch2", **options)
+
+
+def _ch2_cell():
+    """Index and height of the ICON-CH2 cell nearest to the target."""
+    clat, clon, hsurf = fx.small_grid(spacing=0.02, bump=100.0)
+    index = int(np.argmin(haversine_m(TARGET[0], TARGET[1], clat, clon)))
+    return index, float(hsurf[index])
+
+
+def test_forecast_continued_with_ch2(server, tmp_path, caplog):
+    """ICON-CH1 run 03 (33 h) followed by the ICON-CH2 run 00 (120 h): one
+    contiguous forecast, the ICON-CH2 hours at the ICON-CH1 reference
+    height, the collection recorded per hour."""
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW)
+    fx.add_ch2(server, [CH2_RUN], fields=FEW)
+    source = _mixed(server, tmp_path)
+    point = source.grid_point(*TARGET)
+    # the live update never touches the second collection
+    ds_live = source.fetch_latest(point, ["tas", "pr"], since=RUN3)
+    assert ds_live["model"].values.tolist() == [1, 1, 1]
+    assert ds_live["model"].attrs["flag_meanings"] == "none icon-ch1 icon-ch2"
+    assert not any("icon-ch2" in r for r in server.requests)
+    assert not (source.cache_dir / "icon-ch2").exists()
+
+    with caplog.at_level(logging.INFO):
+        fc = source.fetch_forecast(point, ["tas", "pr"])
+    hours = pd.DatetimeIndex(fc.time.values)
+    # the precipitation of an hour needs the next lead: a run of leads
+    # 0..33 serves 33 hours, the ICON-CH2 run of leads 0..120 ends at 119
+    own_end = RUN3 + pd.Timedelta("32h")
+    assert hours[0] == RUN3 and hours[-1] == CH2_RUN + pd.Timedelta("119h")
+    assert (hours[1:] - hours[:-1] == pd.Timedelta("1h")).all()
+    n_own = 33
+    assert fc["model"].values.tolist() == [1] * n_own + [2] * (hours.size - n_own)
+    assert fc["lead"].values[n_own - 1] == 32 and fc["lead"].values[n_own] == 36
+    assert int(fc[flag_name("tas")].max()) == SOURCE
+    # the ICON-CH2 cell is another one at another height (140 m lower on
+    # the test grids): the temperature is moved to the ICON-CH1 reference
+    ch2_index, ch2_height = _ch2_cell()
+    assert abs(ch2_height - point.height) > 50
+    first_ch2 = own_end + pd.Timedelta("1h")  # lead 36 of the ICON-CH2 run
+    raw = fx.field_values("T_2M", CH2_RUN, 36, N)[ch2_index]
+    adjusted = raw + DEFAULT_GRADIENTS["tas"] * (point.height - ch2_height)
+    assert float(fc["tas"].sel(time=first_ch2)) == pytest.approx(adjusted, abs=1e-2)
+    assert float(fc["model_height"].sel(time=own_end)) == pytest.approx(point.height)
+    assert float(fc["model_height"].sel(time=first_ch2)) == pytest.approx(ch2_height)
+    assert np.isfinite(fc["pr"].values).all() and (fc["pr"].values >= 0).all()
+    # attributes name both parts
+    assert fc.attrs["collection"] == "icon-ch1" and fc.attrs["ref_hgt"] == point.height
+    assert fc.attrs["forecast_collection"] == "icon-ch2"
+    assert fc.attrs["forecast_runs"] == "2026-12-29T00:00Z"
+    assert fc.attrs["forecast_cell_height"] == pytest.approx(ch2_height, abs=0.01)
+    assert fc.attrs["forecast_grid_uuid"] == fx.GRID_UUID_CH2
+    assert fc.attrs["runs"] == (
+        "2026-12-29T03:00Z (icon-ch1), 2026-12-29T00:00Z (icon-ch2)"
+    )
+    assert "continued with 84 hour(s) from icon-ch2" in caplog.text
+    # the second collection has its own cell and grid cache
+    saved = json.loads((source.cache_dir / "icon-ch2" / "point.json").read_text())
+    assert saved["collection"] == "icon-ch2" and saved["index"] == ch2_index
+    assert saved["reference_height"] == point.height
+    assert (source.cache_dir / "icon-ch2" / f"grid_{fx.GRID_UUID_CH2[:8]}.nc").exists()
+    own_point = json.loads((source.cache_dir / "point.json").read_text())
+    assert own_point["collection"] == "icon-ch1" and own_point["index"] == point.index
+
+    # a second instance reuses both caches (cheap checks, no constants download)
+    before = len(server.requests)
+    again = _mixed(server, tmp_path)
+    fc2 = again.fetch_forecast(again.grid_point(*TARGET), ["tas", "pr"])
+    assert fc2.time.size == fc.time.size
+    # the constants of the second collection: the cheap cell check only
+    # (one address lookup and the range reads of three fields)
+    assert sum("constants_icon-ch2" in r for r in server.requests[before:]) <= 7
+    assert not any("horizontal_constants.grib2" in r for r in server.requests[before:])
+
+    # the horizon caps the continuation (tas alone: the own run serves 34 h)
+    short = source.fetch_forecast(point, ["tas"], horizon="2D")
+    assert pd.DatetimeIndex(short.time.values)[-1] == RUN3 + pd.Timedelta("48h")
+    assert short["model"].values.tolist().count(2) == 15
+    # a horizon the own run covers: the second collection is not asked
+    before = len(server.requests)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        day = source.fetch_forecast(point, ["tas"], horizon="1D")
+    assert day.time.size == 25 and "forecast_warning" not in day.attrs
+    assert "covers the horizon" in caplog.text and "WARNING" not in caplog.text
+    assert not any("icon-ch2" in r for r in server.requests[before:])
+
+    # without height adjustment the ICON-CH2 values stay at their cell
+    plain = _mixed(server, tmp_path / "plain", adjust_heights=False)
+    fc3 = plain.fetch_forecast(plain.grid_point(*TARGET), ["tas"])
+    first_ch2_tas = RUN3 + pd.Timedelta("34h")  # lead 37 of the ICON-CH2 run
+    raw_37 = fx.field_values("T_2M", CH2_RUN, 37, N)[ch2_index]
+    assert float(fc3["tas"].sel(time=first_ch2_tas)) == pytest.approx(raw_37, abs=1e-2)
+    assert int(fc3["model"].sel(time=first_ch2_tas)) == 2
+    assert "height_adjusted_from" not in fc3.attrs
+
+
+def test_forecast_collection_options(server, tmp_path, caplog):
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW)
+    # the own collection as forecast collection: nothing is extended
+    same = _source(
+        server, tmp_path, now="2026-12-29T05:30", forecast_collection="icon-ch1"
+    )
+    assert same.extension is None
+    fc = same.fetch_forecast(same.grid_point(*TARGET), ["tas"])
+    assert fc.time.size == 34 and "forecast_collection" not in fc.attrs
+    assert fc.attrs["runs"] == "2026-12-29T03:00Z"
+    with pytest.raises(ForcingError, match="one of icon-ch1"):
+        _source(server, tmp_path, now="2026-12-29T05:30", forecast_collection="cosmo")
+    with caplog.at_level(logging.WARNING):
+        _source(server, tmp_path, now="2026-12-29T05:30", forecast_cell_index=3)
+    assert "forecast_cell_index is ignored" in caplog.text
+    # a pinned cell of the forecast collection
+    fx.add_ch2(server, [CH2_RUN], leads=range(0, 40), fields=FEW)
+    pinned = _mixed(server, tmp_path / "pinned", forecast_cell_index=3)
+    point = pinned.grid_point(*TARGET)
+    fc = pinned.fetch_forecast(point, ["tas"])
+    saved = json.loads((pinned.cache_dir / "icon-ch2" / "point.json").read_text())
+    assert saved["index"] == 3 and saved["pinned"] is True
+    assert fc["model"].values.tolist()[-1] == 2
+    assert pinned.extension.name == "icon_ogd[icon-ch2]"
+    # the shared options reach the second collection, the others do not
+    ext = pinned.extension
+    assert ext.workers == 4 and ext.collection == "icon-ch2" and ext.cell_index == 3
+    assert ext.forecast_collection == "icon-ch2" and ext.extension is None
+
+
+def test_forecast_without_a_usable_ch2_run(server, tmp_path, caplog, quick_retries):
+    """The ICON-CH1 forecast stands alone when the second collection cannot
+    help: not on the server, answering errors, or without a run that
+    reaches beyond the own forecast."""
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW)
+    source = _mixed(server, tmp_path)
+    point = source.grid_point(*TARGET)
+    # 1. the collection is unknown to the server (its constants answer 404,
+    #    so no cell can be selected and no run is searched)
+    with caplog.at_level(logging.WARNING):
+        fc = source.fetch_forecast(point, ["tas", "pr"])
+    assert fc.time.size == 33 and "forecast_collection" not in fc.attrs
+    assert fc["model"].values.tolist() == [1] * 33
+    assert "not continued with icon-ch2" in caplog.text
+    assert fc.attrs["forecast_warning"].startswith("not continued with icon-ch2")
+    # 2. a run that ends before the own forecast (listed, but nothing to add)
+    caplog.clear()
+    fx.add_ch2(server, [T("2026-12-28T18:00")], leads=range(0, 41), fields=FEW)
+    with caplog.at_level(logging.WARNING):
+        fc = source.fetch_forecast(point, ["tas", "pr"])
+    assert fc.time.size == 33 and "ends before it" in caplog.text
+    assert "no run of icon-ch2 continues the forecast after" in caplog.text
+    # 3. a complete run exists, but the collection answers 503 to everything
+    fx.add_ch2(server, [CH2_RUN], fields=FEW)
+    good = source.fetch_forecast(point, ["tas", "pr"])
+    assert good.time.size == 117
+    server.down["icon-ch2"] = 503
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        fc = source.fetch_forecast(point, ["tas", "pr"])
+    assert fc.time.size == 33 and "not continued with icon-ch2" in caplog.text
+    assert "cannot check the grid" in caplog.text  # the cached cell was kept
+    # 4. ... and comes back: continued again, same cell
+    server.down.clear()
+    fc = source.fetch_forecast(point, ["tas", "pr"])
+    assert fc.time.size == 117 and fc.attrs["forecast_collection"] == "icon-ch2"
+
+
+def test_forecast_from_ch2_alone_when_ch1_has_no_run(
+    server, tmp_path, caplog, quick_retries
+):
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW)
+    fx.add_ch2(server, [CH2_RUN], fields=FEW)
+    source = _mixed(server, tmp_path)
+    point = source.grid_point(*TARGET)
+    # the own collection answers 503: the forecast is the ICON-CH2 run alone
+    server.down["icon-ch1"] = 503
+    with caplog.at_level(logging.WARNING):
+        fc = source.fetch_forecast(point, ["tas", "pr"])
+    assert "trying icon-ch2 alone" in caplog.text
+    assert "forecast from icon-ch2 alone" in caplog.text
+    hours = pd.DatetimeIndex(fc.time.values)
+    assert hours[0] == CH2_RUN and hours.size == 120
+    assert set(fc["model"].values.tolist()) == {2}
+    assert fc.attrs["forecast_collection"] == "icon-ch2"
+    assert fc.attrs["runs"] == "2026-12-29T00:00Z (icon-ch2)"
+    assert fc.attrs["forecast_warning"].startswith("from icon-ch2 alone; icon-ch1:")
+    assert fc.attrs["ref_hgt"] == point.height  # still the ICON-CH1 reference
+    # both collections down: an error naming both
+    server.down["icon-ch2"] = 503
+    with pytest.raises(ForcingError, match="icon-ch1.*icon-ch2"):
+        source.fetch_forecast(point, ["tas", "pr"])
+    # the own collection has no complete run at all (nothing listed)
+    server.down.clear()
+    server.index.clear()
+    fc = source.fetch_forecast(point, ["tas", "pr"])
+    assert fc.time.size == 120 and set(fc["model"].values.tolist()) == {2}
+
+
+def test_forecast_never_gets_a_hole(server, tmp_path, caplog):
+    """A run whose next part starts after the own forecast is not used; a
+    file that cannot be read cuts the forecast at that hour."""
+    # ICON-CH1: only a run complete to lead 10 (ends 29T 10:00); the
+    # ICON-CH2 run starts at 12:00: using it would leave 11:00 open
+    fx.populate(server, [RUN0], leads=range(0, 11), fields=FEW)
+    fx.add_ch2(server, [T("2026-12-29T12:00")], leads=range(0, 30), fields=FEW)
+    source = _mixed(server, tmp_path, now="2026-12-29T12:30")
+    point = source.grid_point(*TARGET)
+    with caplog.at_level(logging.WARNING):
+        fc = source.fetch_forecast(point, ["tas"])
+    assert pd.DatetimeIndex(fc.time.values)[-1] == RUN0 + pd.Timedelta("10h")
+    assert (
+        "12:00Z starts after it" in caplog.text and "would have a hole" in caplog.text
+    )
+    assert set(fc["model"].values.tolist()) == {1}
+
+    # a listed ICON-CH2 file that cannot be read: the continuation stops
+    # before that hour instead of leaving a hole
+    server.index.clear()
+    server.store("icon-ch2").index.clear()
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW)
+    fx.add_ch2(server, [CH2_RUN], fields=FEW)
+    store = server.store("icon-ch2")
+    broken = store.index[("T_2M", CH2_RUN, 60)]
+    store.files[broken] = b"not a grib file"
+    source = _mixed(server, tmp_path / "second")
+    point = source.grid_point(*TARGET)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        fc = source.fetch_forecast(point, ["tas"])
+    assert pd.DatetimeIndex(fc.time.values)[-1] == CH2_RUN + pd.Timedelta("59h")
+    assert "forecast cut at" in caplog.text and "hour(s) dropped" in caplog.text
+    # the same for the own part: a broken ICON-CH1 file ends the forecast
+    # there, and the continuation does not start from a later hour
+    own_broken = server.index[("T_2M", RUN3, 20)]
+    server.files[own_broken] = b"garbage"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        fc = source.fetch_forecast(point, ["tas"])
+    hours = pd.DatetimeIndex(fc.time.values)
+    assert (hours[1:] - hours[:-1] == pd.Timedelta("1h")).all()
+    assert hours[-1] == CH2_RUN + pd.Timedelta("59h")
+    assert hours[19] == RUN3 + pd.Timedelta("19h")  # the last ICON-CH1 hour
+    assert fc["model"].values.tolist()[:20] == [1] * 20
+    assert fc["model"].values.tolist()[20] == 2  # ICON-CH2 from 23:00 on
+
+
+def test_seam_hour_unreadable_leaves_the_own_forecast_alone(
+    server, tmp_path, caplog, quick_retries
+):
+    """The ICON-CH2 file of the very hour after the own forecast cannot be
+    read: the continuation is dropped (a later start would be a hole)."""
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW)
+    fx.add_ch2(server, [CH2_RUN], fields=FEW)
+    source = _mixed(server, tmp_path)
+    point = source.grid_point(*TARGET)
+    store = server.store("icon-ch2")
+    # tas + pr: the own part ends at lead 32 (11:00), the first ICON-CH2
+    # hour is 12:00 = lead 36, whose precipitation needs leads 36 and 37
+    store.files[store.index[("TOT_PREC", CH2_RUN, 37)]] = b"broken"
+    with caplog.at_level(logging.WARNING):
+        fc = source.fetch_forecast(point, ["tas", "pr"])
+    hours = pd.DatetimeIndex(fc.time.values)
+    assert hours.size == 33 and (hours[1:] - hours[:-1] == pd.Timedelta("1h")).all()
+    assert set(fc["model"].values.tolist()) == {1}
+    assert "could not be read; the forecast would have a hole" in caplog.text
+    assert "forecast_collection" not in fc.attrs
+    # tas alone ends at lead 33 (12:00); lead 37 of T_2M is fine: continued
+    # (34 own hours + the 84 ICON-CH2 hours from 13:00 to lead 120)
+    fc = source.fetch_forecast(point, ["tas"])
+    assert fc.time.size == 118 and fc["model"].values.tolist()[34] == 2
+
+
+def test_ch1_grid_change_during_the_forecast_keeps_the_continuation(
+    server, tmp_path, caplog
+):
+    """The ICON-CH1 grid changes between the cell check and the forecast
+    fetch (the files are already on the new grid, the cell moves): the own
+    part re-selects the cell, and the continuation still follows."""
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW)
+    fx.add_ch2(server, [CH2_RUN], fields=FEW)
+    source = _mixed(server, tmp_path)
+    point = source.grid_point(*TARGET)
+    # the new grid is shifted by half a cell: another index is nearest
+    new_uuid = "5" * 32
+    clat, clon, hsurf = fx.small_grid(bump=20.0)
+    clat, clon = clat + 0.006, clon + 0.006
+    server.set_constants(clat, clon, hsurf, grid_uuid=new_uuid)
+    server.index.clear()
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW, grid_uuid=new_uuid)
+    with caplog.at_level(logging.WARNING):
+        fc = source.fetch_forecast(point, ["tas", "pr"])
+    assert "searching the cell again" in caplog.text
+    saved = json.loads((source.cache_dir / "point.json").read_text())
+    assert saved["grid_uuid"] == new_uuid and saved["index"] != point.index
+    assert saved["reference_height"] == point.height
+    hours = pd.DatetimeIndex(fc.time.values)
+    assert hours.size == 117 and (hours[1:] - hours[:-1] == pd.Timedelta("1h")).all()
+    assert fc["model"].values.tolist()[:33] == [1] * 33
+    assert fc["model"].values.tolist()[33] == 2
+    assert fc.attrs["ref_hgt"] == point.height
+    assert fc.attrs["grid_uuid"] == new_uuid
+    assert fc.attrs["forecast_grid_uuid"] == fx.GRID_UUID_CH2
+    # the caller's point from before the change stays usable in this
+    # instance (the pipeline holds one point for the whole update)
+    again = source.fetch_forecast(point, ["tas"])
+    assert again.time.size == 118 and again.attrs["grid_uuid"] == new_uuid
+    # ... also when the change was noticed in the live fetch
+    newer = "6" * 32
+    clat, clon, hsurf = fx.small_grid(bump=40.0)
+    clat, clon = clat - 0.004, clon - 0.004
+    server.set_constants(clat, clon, hsurf, grid_uuid=newer)
+    server.index.clear()
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW, grid_uuid=newer)
+    live = source.fetch_latest(point, ["tas"], since=RUN3)
+    assert live.attrs["grid_uuid"] == newer
+    fc3 = source.fetch_forecast(point, ["tas", "pr"])
+    assert fc3.time.size == 117 and fc3.attrs["forecast_collection"] == "icon-ch2"
+    assert fc3.attrs["grid_uuid"] == newer
+
+
+def test_continuation_needs_only_the_hours_after_the_own_forecast(
+    server, tmp_path, caplog
+):
+    """An ICON-CH2 run missing an early lead (before the own forecast ends)
+    still continues the forecast; an older run that bridges the seam is
+    used when the newest one starts after it."""
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW)
+    fx.add_ch2(server, [CH2_RUN], fields=FEW)
+    server.remove_field("T_2M", CH2_RUN, 10, collection="icon-ch2")
+    source = _mixed(server, tmp_path)
+    point = source.grid_point(*TARGET)
+    fc = source.fetch_forecast(point, ["tas", "pr"])
+    assert fc.time.size == 117 and fc.attrs["forecast_collection"] == "icon-ch2"
+
+    # ICON-CH1 run 00 complete to lead 10 only (ends 29T 10:00); ICON-CH2
+    # runs 06 and 12 complete at 13:30: run 12 would start after 11:00,
+    # run 06 bridges the seam and is taken
+    server.index.clear()
+    server.store("icon-ch2").index.clear()
+    fx.populate(server, [RUN0], leads=range(0, 11), fields=FEW)
+    fx.add_ch2(server, [T("2026-12-29T06:00"), T("2026-12-29T12:00")], fields=FEW)
+    source = _mixed(server, tmp_path / "second", now="2026-12-29T13:30")
+    point = source.grid_point(*TARGET)
+    with caplog.at_level(logging.WARNING):
+        fc = source.fetch_forecast(point, ["tas"])
+    hours = pd.DatetimeIndex(fc.time.values)
+    # ... up to the horizon (five days from the start of the own part)
+    assert hours[0] == RUN0 and hours[-1] == RUN0 + pd.Timedelta("120h")
+    assert (hours[1:] - hours[:-1] == pd.Timedelta("1h")).all()
+    assert fc["model"].values.tolist()[:11] == [1] * 11
+    assert fc["model"].values.tolist()[11] == 2
+    assert fc["lead"].values[11] == 5  # 11:00 = lead 5 of the 06 UTC run
+    assert fc.attrs["forecast_runs"] == "2026-12-29T06:00Z"
+    assert "would have a hole" not in caplog.text
+
+
+def test_forecast_collection_must_reach_further(server, tmp_path):
+    with pytest.raises(ForcingError, match="reaches no further"):
+        _source(
+            server,
+            tmp_path,
+            now="2026-12-29T05:30",
+            collection="icon-ch2",
+            forecast_collection="icon-ch1",
+        )
+
+
+def test_ch2_grid_change_is_handled_on_its_own_cache(server, tmp_path, caplog):
+    fx.populate(server, [RUN3], leads=range(0, 34), fields=FEW)
+    fx.add_ch2(server, [CH2_RUN], leads=range(0, 60), fields=FEW)
+    source = _mixed(server, tmp_path)
+    point = source.grid_point(*TARGET)
+    fc = source.fetch_forecast(point, ["tas"])
+    ch2_index, ch2_height = _ch2_cell()
+    # MeteoSwiss changes the ICON-CH2 grid: new UUID, cells 30 m higher
+    new_uuid = "3" * 32
+    clat, clon, hsurf = fx.small_grid(spacing=0.02, bump=130.0)
+    server.set_constants(clat, clon, hsurf, grid_uuid=new_uuid, collection="icon-ch2")
+    server.store("icon-ch2").index.clear()
+    fx.populate(
+        server,
+        [CH2_RUN],
+        leads=range(0, 60),
+        fields=FEW,
+        grid_uuid=new_uuid,
+        collection="icon-ch2",
+    )
+    with caplog.at_level(logging.WARNING):
+        fc2 = source.fetch_forecast(point, ["tas"])
+    assert fc2.time.size == fc.time.size
+    assert fc2.attrs["forecast_grid_uuid"] == new_uuid
+    assert fc2.attrs["forecast_cell_height"] == pytest.approx(ch2_height + 30, abs=0.01)
+    # still adjusted to the ICON-CH1 reference height
+    first_ch2 = RUN3 + pd.Timedelta("34h")
+    raw = fx.field_values("T_2M", CH2_RUN, 37, N)[ch2_index]
+    adjusted = raw + DEFAULT_GRADIENTS["tas"] * (point.height - (ch2_height + 30))
+    assert float(fc2["tas"].sel(time=first_ch2)) == pytest.approx(adjusted, abs=1e-2)
+    saved = json.loads((source.cache_dir / "icon-ch2" / "point.json").read_text())
+    assert saved["grid_uuid"] == new_uuid and saved["reference_height"] == point.height
+    # the ICON-CH1 cell and grid are untouched
+    own = json.loads((source.cache_dir / "point.json").read_text())
+    assert own["grid_uuid"] == fx.GRID_UUID
+
+
+def test_mixed_forecast_through_the_pipeline(
+    server, tmp_path, monkeypatch, quick_retries
+):
+    """The forecast file holds both collections; during an outage the
+    stored forecast bridges the hours, ICON-CH2 hours included, flagged 2
+    with their collection kept."""
+    from mb_live_monitor.config import GlacierConfig
+    from mb_live_monitor.forcing.fill import SUBSTITUTE
+    from mb_live_monitor.glacier.elevation_bands import ElevationBands
+    from mb_live_monitor.io.netcdf import open_checked
+    from mb_live_monitor.paths import GlacierPaths
+    from mb_live_monitor.pipeline.context import GlacierContext
+    from mb_live_monitor.pipeline.forcing import update_forcing
+    from mb_live_monitor.pipeline.runs import run_forecast, run_historical
+    from mb_live_monitor.tests import dummies  # noqa: F401  (registers dummy_model)
+
+    fx.populate(server, [RUN0, RUN3], leads=range(0, 34), fields=FEW)
+    fx.add_ch2(server, [CH2_RUN], fields=FEW)
+    config = GlacierConfig.from_dict(
+        {
+            "id": "TEST-02",
+            "name": "Mixed",
+            "lat": TARGET[0],
+            "lon": TARGET[1],
+            "forcing": {
+                "icon_ogd": {
+                    "forecast_at": "05:30",
+                    "options": {
+                        "api_url": server.api_url,
+                        "forecast_collection": "icon-ch2",
+                        "workers": 4,
+                    },
+                }
+            },
+            "runs": [{"model": "dummy_model", "forcing": "icon_ogd"}],
+        }
+    )
+    paths = GlacierPaths(tmp_path / "data", config.id)
+    paths.ensure(config)
+    ElevationBands([2900, 3000], [5e5, 5e5], 100.0).save(paths.elevation_bands_file)
+    ctx = GlacierContext(config, paths)
+    clock = {"now": T("2026-12-29T05:30")}
+    monkeypatch.setattr(src_mod, "utc_now", lambda: clock["now"])
+
+    out = update_forcing(ctx, "icon_ogd", now=clock["now"])
+    assert out.state == "ok", out.message
+    files = ctx.files("icon_ogd")
+    future = open_checked(files.future)
+    assert pd.Timestamp(future.time.values[-1]) == CH2_RUN + pd.Timedelta("119h")
+    assert set(future["model"].values.tolist()) == {1, 2}
+    assert future.attrs["forecast_collection"] == "icon-ch2"
+    hist = open_checked(files.historical)
+    assert set(hist["model"].values.tolist()) == {1}
+    daily = open_checked(files.future_daily)
+    assert "model" in daily and daily["model"].dtype.kind == "i"
+    forecast_step = ctx.status()["steps"]["forcing:icon_ogd:forecast"]
+    assert forecast_step["state"] == "ok" and forecast_step["message"] is None
+    # the models run over the mixed forecast file
+    hist_run = run_historical(ctx, config.runs[0], now=clock["now"])
+    assert hist_run.state == "waiting", hist_run.message  # no complete day yet
+    fc_run = run_forecast(ctx, config.runs[0], now=clock["now"])
+    assert fc_run.state == "ok", fc_run.message
+    future_smb = open_checked(paths.future_smb("dummy_model", "icon_ogd"))
+    assert pd.Timestamp(future_smb.time.values[-1]) >= CH2_RUN + pd.Timedelta("4D")
+
+    # both collections down two days later: the stored forecast bridges the
+    # hours (the models go on); the forecast, stale by then, cannot be
+    # fetched, which makes the update a failure the operator must see
+    clock["now"] = T("2026-12-31T00:30")
+    server.down.update({"icon-ch1": 503, "icon-ch2": 503})
+    out = update_forcing(ctx, "icon_ogd", now=clock["now"])
+    assert out.state == "failed", out.message
+    assert "taken from stored forecasts" in out.message
+    assert "forecast failed" in out.message and "icon-ch2" in out.message
+    hist = open_checked(files.historical)
+    own_end = RUN3 + pd.Timedelta("32h")
+    bridged = hist.sel(time=slice(T("2026-12-29T06:00"), None))
+    assert pd.Timestamp(bridged.time.values[-1]) == T("2026-12-31T00:00")
+    assert set(bridged[flag_name("tas")].values.tolist()) == {SUBSTITUTE}
+    assert set(bridged["model"].sel(time=slice(None, own_end)).values.tolist()) == {1}
+    assert set(
+        bridged["model"].sel(time=slice(own_end + HOUR, None)).values.tolist()
+    ) == {2}
+    assert int(bridged["lead"].sel(time=own_end + HOUR)) == 36
+    # the next update asks the own collection again from the first bridged hour
+    assert files.refetch_from(T("2026-12-29T21:00")) == T("2026-12-29T21:00")
+
+    # ICON-CH1 back, ICON-CH2 still down, the forecast stale: a reduced
+    # forecast, ok but visible in the status
+    clock["now"] = T("2026-12-31T05:30")
+    server.down.clear()
+    server.down["icon-ch2"] = 503
+    fx.populate(
+        server,
+        [T("2026-12-31T00:00"), T("2026-12-31T03:00")],
+        leads=range(0, 34),
+        fields=FEW,
+    )
+    out = update_forcing(ctx, "icon_ogd", now=clock["now"])
+    assert out.state == "ok", out.message
+    forecast_step = ctx.status()["steps"]["forcing:icon_ogd:forecast"]
+    assert forecast_step["state"] == "ok"
+    assert forecast_step["message"].startswith("reduced forecast: not continued")
+    assert forecast_step["details"]["forecast_end"] == "2027-01-01T11:00"
+    future = open_checked(files.future)
+    assert set(future["model"].values.tolist()) == {1}
+    assert future.attrs["forecast_warning"].startswith("not continued with icon-ch2")
+
+
 # ---------------------------------------------------------- network check
 
 
@@ -709,3 +1230,17 @@ def test_live_hintereisferner(tmp_path):
     fc = source.fetch_forecast(point, ["tas", "pr"], horizon="12h")
     assert fc.time.size >= 10
     assert int(ds[flag_name("tas")].max()) == SOURCE  # all source values
+    # the ICON-CH1 forecast continued with ICON-CH2 (a few hours of it)
+    mixed = IconOgdSource(
+        ForcingConfig(options={"forecast_collection": "icon-ch2"}),
+        cache_dir=tmp_path / "cache",
+    )
+    fc2 = mixed.fetch_forecast(point, ["tas", "pr"], horizon="40h")
+    hours = pd.DatetimeIndex(fc2.time.values)
+    assert (hours[1:] - hours[:-1] == pd.Timedelta("1h")).all()
+    codes = fc2["model"].values.tolist()
+    assert codes[0] == 1 and codes[-1] == 2 and codes == sorted(codes)
+    assert fc2.attrs["forecast_collection"] == "icon-ch2"
+    assert 2000 < fc2.attrs["forecast_cell_height"] < 3600
+    assert (tmp_path / "cache" / "icon-ch2" / "point.json").exists()
+    assert 240 < float(fc2["tas"].mean()) < 300

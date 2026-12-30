@@ -155,9 +155,15 @@ def update_forcing(
                 fc = source.fetch_forecast(point, files.variables)
                 files.replace_future(fc)
                 details["forecast_end"] = str(fc.time.values[-1])[:16]
+                # a source may deliver a reduced forecast (e.g. one of two
+                # collections missing): fine for the models, but visible
+                warning = fc.attrs.get("forecast_warning")
+                if warning:
+                    logger.warning("%s: forecast %s", source_name, warning)
                 ctx.record(
                     f"{step}:forecast",
                     "ok",
+                    message=f"reduced forecast: {warning}" if warning else None,
                     details={"forecast_end": details["forecast_end"]},
                 )
             except MBLMError as exc:

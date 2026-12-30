@@ -3,7 +3,8 @@
 The encoder writes messages in the layout of the OGD fields (unstructured
 grid template 3.101, ensemble product templates 4.1 and 4.11, simple
 packing), the server answers the STAC search, the collection assets and
-range requests for the files, so the whole source runs against it.
+range requests for the files of one or more collections, so the whole
+source runs against it.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ import numpy as np
 import pandas as pd
 
 GRID_UUID = "17643da2574959b644d254a3cd6e2bc0"
+#: the grid of the second collection (ICON-CH2) in the tests
+GRID_UUID_CH2 = "2b7c1e0f4a9d4c6e8f0a1b2c3d4e5f60"
 #: OGD field -> (discipline, category, number, level type, level)
 PARAMS: dict[str, tuple[int, int, int, int, float]] = {
     "T_2M": (0, 0, 0, 103, 2),
@@ -179,41 +182,104 @@ def decoded(values, bits: int = 16) -> np.ndarray:
 
 
 @dataclass
-class FakeOgd:
-    """In-memory OGD: fields per (variable, run, lead) and the constants."""
+class FakeStore:
+    """The files of one collection: fields per (variable, run, lead) and
+    the constants."""
 
-    collection: str = "ogd-forecasting-icon-ch1"
+    #: short name, e.g. ``icon-ch1``
+    short: str
     files: dict[str, bytes] = field(default_factory=dict)
     #: (variable, run, lead) -> file name
     index: dict[tuple[str, pd.Timestamp, int], str] = field(default_factory=dict)
-    constants_name: str = "horizontal_constants_icon-ch1-eps.grib2"
+
+    @property
+    def collection_id(self) -> str:
+        return f"ch.meteoschweiz.ogd-forecasting-{self.short}"
+
+    @property
+    def constants_name(self) -> str:
+        return f"horizontal_constants_{self.short}-eps.grib2"
+
+
+@dataclass
+class FakeOgd:
+    """In-memory OGD serving one or more collections.
+
+    ``files``, ``index`` and ``constants_name`` are those of the primary
+    collection (``collection``); ``store()`` reaches the others.
+    """
+
+    collection: str = "ogd-forecasting-icon-ch1"
     page_size: int = 100
     range_supported: bool = True
     #: also list an ensemble member per file, whatever the search filter says
     serve_perturbed: bool = False
-    #: HTTP status codes to answer before working normally (per path prefix)
+    #: HTTP status codes to answer before working normally (any request)
     fail_queue: list[int] = field(default_factory=list)
+    #: collections (short names) that answer every request with this status
+    down: dict[str, int] = field(default_factory=dict)
     requests: list[str] = field(default_factory=list)
+    stores: dict[str, FakeStore] = field(default_factory=dict)
     _server: ThreadingHTTPServer | None = None
+
+    def __post_init__(self) -> None:
+        self.store(self.primary)
 
     # ------------------------------------------------------------ content
 
-    def add_field(self, variable, run, lead, values, *, kind="instant", **kwargs):
+    @property
+    def primary(self) -> str:
+        return self.collection.replace("ogd-forecasting-", "")
+
+    def store(self, short: str | None = None) -> FakeStore:
+        """The store of a collection (created on first use)."""
+        short = short or self.primary
+        if short not in self.stores:
+            self.stores[short] = FakeStore(short)
+        return self.stores[short]
+
+    @property
+    def files(self) -> dict[str, bytes]:
+        return self.store().files
+
+    @property
+    def index(self) -> dict[tuple[str, pd.Timestamp, int], str]:
+        return self.store().index
+
+    @property
+    def constants_name(self) -> str:
+        return self.store().constants_name
+
+    def add_field(
+        self, variable, run, lead, values, *, kind="instant", collection=None, **kwargs
+    ):
+        store = self.store(collection)
         run = pd.Timestamp(run)
-        name = f"icon-ch1-eps-{run:%Y%m%d%H%M}-{lead}-{variable.lower()}-ctrl.grib2"
-        self.files[name] = encode_message(
+        name = (
+            f"{store.short}-eps-{run:%Y%m%d%H%M}-{lead}-{variable.lower()}-ctrl.grib2"
+        )
+        store.files[name] = encode_message(
             values, field=variable, ref_time=run, lead=lead, kind=kind, **kwargs
         )
-        self.index[(variable, run, int(lead))] = name
+        store.index[(variable, run, int(lead))] = name
         return name
 
-    def remove_field(self, variable, run, lead):
-        name = self.index.pop((variable, pd.Timestamp(run), int(lead)))
-        self.files.pop(name, None)
+    def remove_field(self, variable, run, lead, *, collection=None):
+        store = self.store(collection)
+        name = store.index.pop((variable, pd.Timestamp(run), int(lead)))
+        store.files.pop(name, None)
 
     def set_constants(
-        self, clat, clon, hsurf, *, grid_uuid=GRID_UUID, extra_first=True
+        self,
+        clat,
+        clon,
+        hsurf,
+        *,
+        grid_uuid=GRID_UUID,
+        extra_first=True,
+        collection=None,
     ):
+        store = self.store(collection)
         parts = []
         if extra_first:
             # the real file starts with other fields; the scan has to skip them
@@ -238,7 +304,19 @@ class FakeOgd:
                     bits=24,
                 )
             )
-        self.files[self.constants_name] = b"".join(parts)
+        store.files[store.constants_name] = b"".join(parts)
+
+    def _store_of_id(self, collection_id: str) -> FakeStore | None:
+        for store in self.stores.values():
+            if store.collection_id == collection_id:
+                return store
+        return None
+
+    def _store_of_file(self, name: str) -> FakeStore | None:
+        for store in self.stores.values():
+            if name in store.files:
+                return store
+        return None
 
     # ------------------------------------------------------------- server
 
@@ -259,12 +337,17 @@ class FakeOgd:
             def log_message(self, *args):  # silence
                 pass
 
-            def _fail(self) -> bool:
+            def _status(self, code: int) -> None:
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def _fail(self, short: str | None = None) -> bool:
                 if ogd.fail_queue:
-                    code = ogd.fail_queue.pop(0)
-                    self.send_response(code)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
+                    self._status(ogd.fail_queue.pop(0))
+                    return True
+                if short is not None and short in ogd.down:
+                    self._status(ogd.down[short])
                     return True
                 return False
 
@@ -279,10 +362,12 @@ class FakeOgd:
             def do_POST(self):
                 path = urlparse(self.path).path
                 ogd.requests.append(f"POST {path}")
-                if self._fail():
-                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length) or b"{}")
+                wanted = (body.get("collections") or [""])[0]
+                store = ogd._store_of_id(wanted)
+                if self._fail(store.short if store else None):
+                    return
                 if not path.endswith("/search"):
                     return self._json({"message": "not found"}, 404)
                 self._json(ogd.search(body))
@@ -290,27 +375,31 @@ class FakeOgd:
             def do_GET(self):
                 path = urlparse(self.path).path
                 ogd.requests.append(f"GET {path}")
-                if self._fail():
-                    return
                 if path.endswith("/assets"):
+                    collection_id = path.rsplit("/", 2)[-2]
+                    store = ogd._store_of_id(collection_id)
+                    if self._fail(store.short if store else None):
+                        return
+                    if store is None:
+                        return self._json({"message": "no such collection"}, 404)
                     return self._json(
                         {
                             "assets": [
                                 {
-                                    "id": ogd.constants_name,
-                                    "href": f"{ogd.url}/files/{ogd.constants_name}",
+                                    "id": store.constants_name,
+                                    "href": f"{ogd.url}/files/{store.constants_name}",
                                 }
                             ]
                         }
                     )
                 if "/files/" in path:
                     name = path.rsplit("/", 1)[1]
-                    data = ogd.files.get(name)
-                    if data is None:
-                        self.send_response(404)
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
+                    store = ogd._store_of_file(name)
+                    if self._fail(store.short if store else None):
                         return
+                    data = store.files.get(name) if store else None
+                    if data is None:
+                        return self._status(404)
                     rng = self.headers.get("Range")
                     if rng and ogd.range_supported:
                         start, end = rng.replace("bytes=", "").split("-")
@@ -334,6 +423,8 @@ class FakeOgd:
                     self.end_headers()
                     self.wfile.write(chunk)
                     return
+                if self._fail():
+                    return
                 self._json({"message": "not found"}, 404)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -354,17 +445,20 @@ class FakeOgd:
         ref = body.get("forecast:reference_datetime", "")
         page = int(body.get("page", 0))
         limit = int(body.get("limit", self.page_size))
+        wanted = (body.get("collections") or [""])[0]
+        store = self._store_of_id(wanted)
+        index = store.index if store is not None else {}
         if "/" in ref:
             since = pd.Timestamp(ref.split("/")[0]).tz_localize(None)
-            matches = [k for k in self.index if k[0] == variable and k[1] >= since]
+            matches = [k for k in index if k[0] == variable and k[1] >= since]
         else:
             when = pd.Timestamp(ref).tz_localize(None)
-            matches = [k for k in self.index if k[0] == variable and k[1] == when]
+            matches = [k for k in index if k[0] == variable and k[1] == when]
         matches.sort(key=lambda k: (k[1], k[2]))
         chunk = matches[page * limit : (page + 1) * limit]
         features = []
         for var, run, lead in chunk:
-            name = self.index[(var, run, lead)]
+            name = index[(var, run, lead)]
             features.append(
                 {
                     "id": name,
@@ -412,9 +506,13 @@ class FakeOgd:
 N_SIDE = 5
 
 
-def small_grid(*, uuid: str = GRID_UUID, bump: float = 0.0):
-    lats = 46.78 + 0.01 * np.arange(N_SIDE)
-    lons = 10.74 + 0.01 * np.arange(N_SIDE)
+def small_grid(
+    *, uuid: str = GRID_UUID, bump: float = 0.0, spacing: float = 0.01, n_side=N_SIDE
+):
+    """Cell centres and heights of a small grid; ``spacing`` in degrees
+    (0.01 ~ the 1 km of ICON-CH1, 0.02 ~ ICON-CH2)."""
+    lats = 46.78 + spacing * np.arange(n_side)
+    lons = 10.74 + spacing * np.arange(n_side)
     clat, clon = (a.ravel() for a in np.meshgrid(lats, lons, indexing="ij"))
     hsurf = 2500.0 + 40.0 * np.arange(clat.size) + bump
     return clat, clon, hsurf
@@ -478,6 +576,7 @@ def populate(
     grid_uuid: str = GRID_UUID,
     n: int = N_SIDE * N_SIDE,
     kinds=None,
+    collection: str | None = None,
     **encode_kwargs,
 ) -> None:
     from mb_live_monitor.forcing.icon_ogd.source import KINDS
@@ -493,5 +592,20 @@ def populate(
                     field_values(name, run, lead, n),
                     kind=kinds[name],
                     grid_uuid=grid_uuid,
+                    collection=collection,
                     **encode_kwargs,
                 )
+
+
+def add_ch2(ogd: FakeOgd, runs, *, leads: range = range(0, 121), **kwargs) -> None:
+    """A second collection ``icon-ch2`` on the server: a coarser grid with
+    its own UUID and heights 100 m above the ICON-CH1 cells, and the given
+    runs."""
+    if ogd.store("icon-ch2").constants_name not in ogd.store("icon-ch2").files:
+        clat, clon, hsurf = small_grid(spacing=0.02, bump=100.0)
+        ogd.set_constants(
+            clat, clon, hsurf, grid_uuid=GRID_UUID_CH2, collection="icon-ch2"
+        )
+    populate(
+        ogd, runs, leads=leads, grid_uuid=GRID_UUID_CH2, collection="icon-ch2", **kwargs
+    )

@@ -38,7 +38,10 @@ is down: the next update asks again from the first substituted hour and
 replaces the values once the provider is back. If the state stays
 `waiting` for longer than the provider keeps its runs (a day for
 ICON-CH1), the oldest substituted hours keep the forecast values for
-good. `failed` means the hours could not be bridged either: a hole, the
+good. The stored forecast reaches 33 h with ICON-CH1 alone and about five
+days with `forecast_collection: icon-ch2` (the `model` variable of a
+bridged hour names the collection that predicted it). `failed` means the
+hours could not be bridged either: a hole, the
 models wait at it until it is closed. A source with an archive closes it
 with its backfill; a source without one (`icon_ogd`) fills a hole older
 than `refetch_hours` by interpolation or diurnal template (flags `1`/`3`,
@@ -52,7 +55,10 @@ update tries again until one succeeds (a stored forecast older than a day
 counts as missing), so a transient failure heals itself within one
 update interval; `mblm forcing update <glacier.yml> <source> --forecast`
 fetches it at once. The historical data is unaffected (see
-`forcing:<source>`).
+`forcing:<source>`). With a `forecast_collection` the forecast fails only
+when neither collection has a usable run; one of them missing gives a
+shorter forecast, a warning in the log and the message "reduced
+forecast: ..." on the `ok` entry (`mblm status`), not a failure.
 
 ## `forcing:<source>:backfill` is `waiting` or `failed`
 
