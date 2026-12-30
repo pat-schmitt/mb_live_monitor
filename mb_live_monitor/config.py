@@ -17,13 +17,14 @@ Example::
     lat: 46.80
     lon: 10.76
     forcing:
-      icon_ogd: {schedule: ["03:00", "09:00", "15:00", "21:00"], forecast_at: "03:00"}
+      icon_ogd: {forecast_at: "02:30"}   # schedule: the source's default times
     runs:
       - {model: oggm, forcing: icon_ogd}
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from datetime import date
@@ -90,7 +91,8 @@ class _Strict(BaseModel):
 class ForcingConfig(_Strict):
     """Settings of one forcing source for one glacier."""
 
-    #: UTC times (``HH:MM``) at which the source is updated
+    #: UTC times (``HH:MM``) at which the source is updated; empty: the
+    #: source's ``default_schedule`` (filled in when the glacier loads)
     schedule: list[str] = Field(default_factory=list)
     #: UTC time at which the multi-day forecast is fetched (live sources)
     forecast_at: str | None = None
@@ -350,6 +352,34 @@ class GlacierConfig(_Strict):
                 "at least one forcing source with role 'live' is required "
                 "for computed runs"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _default_schedules(self) -> GlacierConfig:
+        """A source without ``schedule`` runs at its plugin's default times.
+
+        The plugin is looked up here so that every reader of the schedule
+        (cron rendering, the forecast slot, the daily run time) sees the
+        same list. A source that cannot be loaded keeps the empty list.
+        """
+        from .forcing.registry import get_source
+
+        for name, source in self.forcing.items():
+            if source.schedule:
+                continue
+            try:
+                default = sorted(
+                    _validate_time(t) for t in get_source(name).default_schedule
+                )
+            except Exception as exc:  # not installed or broken
+                logging.getLogger(__name__).warning(
+                    "forcing source %r: no schedule configured and its default "
+                    "could not be read (%s); the crontab will have no line for it",
+                    name,
+                    exc,
+                )
+                continue
+            source.schedule = default
         return self
 
     @property

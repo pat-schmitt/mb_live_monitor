@@ -16,7 +16,7 @@ over time (``historical_climate.nc``, ``historical_smb.nc``, ...):
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -232,13 +232,17 @@ def append_timeseries(
     create: bool = True,
     required_vars: tuple[str, ...] | list[str] = (),
     int_fill: Mapping[str, int] | None = None,
+    refresh_attrs: Iterable[str] = (),
 ) -> MergeResult:
     """Merge ``new`` into the file at ``path`` and write it back atomically.
 
     If the file does not exist and ``create`` is True, ``new`` becomes the
     file. With ``backup`` the previous version is kept as ``<name>_old.nc``.
     Nothing is written when the merge adds or replaces no timestamp.
-    ``int_fill`` is passed to :func:`merge_by_time`.
+    ``int_fill`` is passed to :func:`merge_by_time`. The file's global
+    attributes are kept, except those named in ``refresh_attrs``, which
+    take the value of ``new`` when it has them (attributes that describe
+    the newest data rather than the file).
     """
     path = Path(path)
     validate_timeseries(new, required_vars=required_vars, source="new data")
@@ -248,6 +252,9 @@ def append_timeseries(
         if not result.changed:
             logger.info("%s: nothing new, file untouched", path)
             return result
+        for key in refresh_attrs:
+            if key in new.attrs:
+                result.dataset.attrs[key] = new.attrs[key]
         if backup:
             rotate_old(path)
     elif create:

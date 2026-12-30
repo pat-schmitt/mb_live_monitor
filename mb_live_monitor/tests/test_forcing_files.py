@@ -27,6 +27,131 @@ def files(tmp_path) -> ForcingFiles:
     return ForcingFiles(paths, "src", variables=["tas", "pr"], keep_forecasts=2)
 
 
+def test_fill_from_forecasts_and_refetch_from(files, caplog):
+    from mb_live_monitor.forcing.fill import SUBSTITUTE
+
+    assert files.refetch_from("2026-06-01") is None
+    assert files.fill_from_forecasts("2026-06-03") is None
+    files.update_historical(hourly("2026-06-01", 48))  # to 06-02 23:00
+    end = pd.Timestamp("2026-06-02T23:00")
+    assert files.refetch_from("2026-06-01") == end
+    assert files.fill_from_forecasts(end) is None  # nothing missing
+    assert files.fill_from_forecasts("2026-06-03T06:00") is None  # no forecast yet
+
+    # an older forecast with lead and a newer one: the newer wins on overlap
+    old = hourly("2026-06-02T12:00", 36, offset=1.0)
+    old["lead"] = ("time", np.arange(36, dtype=np.int16))
+    files.replace_future(old)
+    files.replace_future(hourly("2026-06-03T03:00", 24, offset=2.0))
+    assert (
+        len(files.forecast_files()) == 2 and files.forecast_files()[0] == files.future
+    )
+
+    result = files.fill_from_forecasts("2026-06-03T06:00")
+    assert result.n_added == 7 and result.n_replaced == 0  # 06-03 00:00..06:00
+    ds = open_checked(files.historical)
+    assert ds.time.size == 55
+    flags = ds["tas_filled"].sel(time=slice("2026-06-02T22:00", None)).values
+    assert flags.tolist() == [0, 0] + [SUBSTITUTE] * 7
+    # hours 00..02 from the old forecast (offset 1), 03..06 from the new one
+    old_hours = ds["tas"].sel(time=slice("2026-06-03T00:00", "2026-06-03T02:00"))
+    new_hours = ds["tas"].sel(time=slice("2026-06-03T03:00", "2026-06-03T06:00"))
+    np.testing.assert_allclose(
+        old_hours.values, old["tas"].sel(time=old_hours.time).values
+    )
+    assert float(new_hours.isel(time=0)) == pytest.approx(
+        float(old["tas"].sel(time="2026-06-03T03:00")) + 1.0
+    )
+    assert "lead" in ds and int(ds["lead"].sel(time="2026-06-03T01:00")) == 13
+    # the newer forecast had no lead: the inserted fill, kept as integer
+    assert ds["lead"].dtype.kind == "i"
+    assert int(ds["lead"].sel(time="2026-06-03T04:00")) == -1
+    # the source's own fills (interpolated etc.) are not asked again
+    ds["tas_filled"].loc[{"time": "2026-06-02T10:00"}] = 1
+    from mb_live_monitor.io.netcdf import write_netcdf
+
+    write_netcdf(ds, files.historical)
+    assert files.refetch_from("2026-06-01") == pd.Timestamp("2026-06-03T00:00")
+    assert files.refetch_from("2026-06-01") == pd.Timestamp("2026-06-03T00:00")
+    assert files.refetch_from("2026-06-03T04:00") == pd.Timestamp("2026-06-03T04:00")
+    # only the holes within the look-back are filled (10:00, 11:00, 12:00)
+    assert files.fill_from_forecasts("2026-06-03T12:00", lookback="2h").n_added == 3
+
+    # a forecast file that cannot be read is skipped; the archived one serves
+    files.future.write_text("broken")
+    with caplog.at_level("WARNING"):
+        result = files.fill_from_forecasts("2026-06-03T14:00")
+    assert "unusable" in caplog.text
+    assert result.n_added == 5  # 07..09 and 13..14 from the archived forecast
+    assert files.refetch_from("2026-06-03T07:00") == pd.Timestamp("2026-06-03T07:00")
+
+
+def test_refetch_from_gap_straddling_the_horizon(files):
+    files.update_historical(hourly("2026-06-01", 25))  # to 06-02 00:00
+    files.update_historical(hourly("2026-06-02T13:00", 41))  # 13:00 .. 06-04 05:00
+    # the gap 01:00..12:00 starts before the horizon and reaches into it
+    assert files.refetch_from("2026-06-02T02:00") == pd.Timestamp("2026-06-02T02:00")
+    assert files.refetch_from("2026-06-02T13:00") == pd.Timestamp("2026-06-04T05:00")
+
+
+def test_fill_from_forecasts_flags_missing_extras(files):
+    from mb_live_monitor.forcing.fill import MISSING, SUBSTITUTE
+
+    files.update_historical(hourly("2026-06-01", 24))
+    with_snw = hourly("2026-06-02", 6, offset=1.0)
+    with_snw["snw"] = ("time", np.full(6, 100.0))
+    files.replace_future(with_snw)
+    files.replace_future(hourly("2026-06-02T06:00", 6, offset=2.0))  # no snw
+    files.fill_from_forecasts("2026-06-02T11:00")
+    ds = open_checked(files.historical)
+    filled = ds.sel(time=slice("2026-06-02", None))
+    assert filled["snw_filled"].values.tolist() == [SUBSTITUTE] * 6 + [MISSING] * 6
+    assert filled["tas_filled"].values.tolist() == [SUBSTITUTE] * 12
+    assert np.isnan(filled["snw"].values[6:]).all()
+
+
+def test_fill_old_gaps_closes_only_what_the_source_cannot_serve(files, caplog):
+    from mb_live_monitor.forcing.fill import INTERPOLATED, SOURCE, TEMPLATE
+
+    assert files.fill_old_gaps("2026-06-10") == 0  # no file yet
+    files.update_historical(hourly("2026-06-01", 48))  # to 06-02 23:00
+    # a 3 h gap (06-03 00..02), a 12 h gap (06-04 00..11), a NaN row
+    files.update_historical(hourly("2026-06-03T03:00", 21))
+    with_hole = hourly("2026-06-04T12:00", 60)  # to 06-06 23:00
+    with_hole["tas"][5] = np.nan
+    files.update_historical(with_hole)
+    files.update_historical(hourly("2026-06-08", 24))  # the gap 06-07 is recent
+    assert len(files.gaps()) == 4
+    n = files.fill_old_gaps("2026-06-07")
+    assert n == 3 + 12 + 1
+    assert "16 hour(s) before 2026-06-07" in caplog.text
+    ds = open_checked(files.historical)
+    flags = ds["tas_filled"].to_series()
+    assert (flags["2026-06-03T00:00":"2026-06-03T02:00"] == INTERPOLATED).all()
+    assert (flags["2026-06-04T00:00":"2026-06-04T11:00"] == TEMPLATE).all()
+    assert flags["2026-06-04T17:00"] == INTERPOLATED
+    assert flags["2026-06-04T16:00"] == SOURCE and flags["2026-06-04T18:00"] == SOURCE
+    assert (ds["pr_filled"].to_series()["2026-06-04T17:00"]) == SOURCE
+    assert np.isfinite(ds["tas"].values).all()
+    assert files.gaps() == [
+        (pd.Timestamp("2026-06-07T00:00"), pd.Timestamp("2026-06-07T23:00"))
+    ]
+    assert files.fill_old_gaps("2026-06-07") == 0  # nothing old left
+
+
+def test_update_historical_refreshes_the_attrs_of_the_newest_data(files):
+    first = hourly("2026-06-01", 24)
+    first.attrs.update(ref_hgt=3000.0, runs="run A", cell_height=3000.0)
+    files.update_historical(first)
+    second = hourly("2026-06-02", 24)
+    second.attrs.update(ref_hgt=2900.0, runs="run B", cell_height=3050.0, extra="x")
+    files.update_historical(second)
+    attrs = open_checked(files.historical).attrs
+    assert attrs["runs"] == "run B" and attrs["cell_height"] == 3050.0
+    assert attrs["ref_hgt"] == 3000.0  # the file's height base does not move
+    assert attrs["extra"] == "x"
+
+
 def test_update_historical_merges_newest_wins(files):
     first = files.update_historical(hourly("2026-06-01", 48))
     assert first.n_added == 48 and files.historical.exists()

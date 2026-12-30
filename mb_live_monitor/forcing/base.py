@@ -15,6 +15,7 @@ through :func:`mb_live_monitor.optional.require`.
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -29,6 +30,8 @@ from ..exceptions import ForcingError
 from ..io.netcdf import validate_timeseries
 from ..io.timeseries import infer_step, to_index
 from . import variables as canon
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -77,6 +80,13 @@ class ForcingSource(ABC):
     supports_archive: ClassVar[bool] = False
     #: UTC times suggested for ``schedule`` in ``glacier.yml``
     default_schedule: ClassVar[tuple[str, ...]] = ()
+    #: how far back (hours) a live update asks again for hours of the file
+    #: that are missing or flagged (filled from a stored forecast): the
+    #: time the provider keeps the runs that could still improve them
+    refetch_hours: ClassVar[int] = 48
+    #: the options the source reads; others are reported as probable typos
+    #: (empty = no check)
+    known_options: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(
         self, config: ForcingConfig | None = None, *, cache_dir: Path | None = None
@@ -84,6 +94,80 @@ class ForcingSource(ABC):
         self.config = config or ForcingConfig()
         self.options: dict[str, Any] = dict(self.config.options)
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        if self.known_options:
+            unknown = sorted(set(self.options) - self.known_options)
+            if unknown:
+                logger.warning(
+                    "%s: unknown option(s) %s are ignored (known: %s)",
+                    self.name,
+                    unknown,
+                    ", ".join(sorted(self.known_options)),
+                )
+
+    # -------------------------------------------------------------- options
+
+    def int_option(self, key: str, default: int, *, minimum: int | None = None) -> int:
+        """An integer option (strings of digits accepted, booleans refused)."""
+        value = self.options.get(key, default)
+        if isinstance(value, bool) or not str(value).strip().lstrip("-").isdigit():
+            raise ForcingError(f"option {key!r} needs a whole number, not {value!r}")
+        number = int(value)
+        if minimum is not None and number < minimum:
+            raise ForcingError(f"option {key!r} must be at least {minimum}")
+        return number
+
+    def float_option(
+        self,
+        key: str,
+        default: float | None,
+        *,
+        minimum: float | None = None,
+        exclusive: bool = False,
+    ) -> float | None:
+        """A number option (None when unset and no default).
+
+        With ``minimum`` smaller values are refused; ``exclusive`` refuses
+        the minimum itself (e.g. a timeout that must be positive).
+        """
+        value = self.options.get(key, default)
+        if value is None or value == "":
+            return None
+        try:
+            if isinstance(value, bool):
+                raise ValueError
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ForcingError(
+                f"option {key!r} needs a number, not {value!r}"
+            ) from None
+        if minimum is not None and (
+            number < minimum or (exclusive and number == minimum)
+        ):
+            bound = f"greater than {minimum}" if exclusive else f"at least {minimum}"
+            raise ForcingError(f"option {key!r} must be {bound}, not {value!r}")
+        return number
+
+    def bool_option(self, key: str, default: bool) -> bool:
+        """A true/false option (``yes``/``no``/``on``/``off``/``1``/``0`` too)."""
+        value = self.options.get(key, default)
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in ("true", "yes", "on", "1"):
+            return True
+        if text in ("false", "no", "off", "0"):
+            return False
+        raise ForcingError(f"option {key!r} needs true or false, not {value!r}")
+
+    def str_option(self, key: str, default: str, *, choices: Iterable[str] = ()) -> str:
+        """A text option, optionally restricted to ``choices``."""
+        value = str(self.options.get(key, default))
+        allowed = list(choices)
+        if allowed and value not in allowed:
+            raise ForcingError(
+                f"option {key!r} must be one of {', '.join(allowed)}, not {value!r}"
+            )
+        return value
 
     @property
     def archive_start(self) -> pd.Timestamp | None:
@@ -148,6 +232,7 @@ class ForcingSource(ABC):
         *,
         what: str = "fetched data",
         allow_all_nan: Iterable[str] = (),
+        gaps_ok: bool = False,
     ) -> xr.Dataset:
         """Validate a dataset returned by a fetch method.
 
@@ -155,6 +240,9 @@ class ForcingSource(ABC):
         the native time step and the plausible ranges; sets the canonical
         attributes. Returns ``ds``. Variables in ``allow_all_nan`` may be
         entirely missing in the window (a documented gap of the source).
+        With ``gaps_ok`` the steps may be skipped (a source that leaves
+        out the hours it cannot deliver); the spacing then only has to be
+        a multiple of the native step.
         """
         names = canon.check_names(variables)
         nan_ok = [n for n in names if n in set(allow_all_nan)]
@@ -169,7 +257,16 @@ class ForcingSource(ABC):
         index = to_index(ds)
         if len(index) > 1:
             step = infer_step(index)
-            if step != pd.Timedelta(cls.time_step):
+            expected = pd.Timedelta(cls.time_step)
+            if gaps_ok:
+                # the spacing is the native step or a multiple of it (a hole)
+                diffs = pd.TimedeltaIndex(index[1:] - index[:-1])
+                wrong = step < expected or any(
+                    d % expected != pd.Timedelta(0) for d in diffs
+                )
+            else:
+                wrong = step != expected
+            if wrong:
                 raise ForcingError(
                     f"{cls.name}: {what} has time step {step}, expected {cls.time_step}"
                 )

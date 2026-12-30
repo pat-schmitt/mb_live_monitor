@@ -17,13 +17,23 @@ this repository is runnable and testable by anyone.
    backfill of a source without a live feed). Methods: `grid_point`,
    `fetch_latest`, and if supported `fetch_forecast` and `fetch_archive`.
    The source specific `options` of `glacier.yml` are available as
-   `self.options`.
+   `self.options`; `int_option`, `float_option`, `bool_option` and
+   `str_option` read them with a default and a clear error (bounds with
+   `minimum`, choices for strings), and a class that lists its
+   `known_options` gets unknown ones reported in the log.
+   `refetch_hours` (default 48) tells the live update how far back it may
+   ask the source again for hours that are missing or substituted. A
+   glacier configured without `schedule` for the source gets
+   `default_schedule`; to find it, loading a `glacier.yml` imports the
+   source's module, so keep the module import cheap and free of side
+   effects (heavy dependencies belong inside the methods).
 2. Map the source's variables to the canonical names and units with
    `forcing/variables.standardize` (rename plus unit converters); convert
    accumulated quantities to per-step values labelled at interval start.
    Return every dataset through `check_output`, which validates time axis,
-   time step and plausible ranges and sets the canonical attributes; put
-   `GridPoint.as_attrs()` into the global attributes.
+   time step and plausible ranges and sets the canonical attributes
+   (`gaps_ok=True` for a source that leaves out the steps it cannot
+   deliver); put `GridPoint.as_attrs()` into the global attributes.
 3. Gaps and heights: `forcing/fill.py` completes an hourly axis and marks
    every filled value in a flag `<variable>_filled` (0 source, 1
    interpolated, 2 substitute, 3 template, 4 missing); a value the source

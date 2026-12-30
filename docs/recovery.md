@@ -27,6 +27,33 @@ The source could not be reached or delivered nothing new.
 4. The previous version of the file is in `historical_climate_old.nc` if
    the new one looks wrong.
 
+## `forcing:<source>` is `waiting`
+
+Either the live fetch failed (the message names the error) and the hours
+up to now were taken from the stored forecasts, flagged `2` in
+`<variable>_filled`, or the fetch succeeded but the file still ends
+before the current hour (`N step(s) behind`: the provider is late). The
+models keep running on what is there. Nothing to do while the provider
+is down: the next update asks again from the first substituted hour and
+replaces the values once the provider is back. If the state stays
+`waiting` for longer than the provider keeps its runs (a day for
+ICON-CH1), the oldest substituted hours keep the forecast values for
+good. `failed` means the hours could not be bridged either: a hole, the
+models wait at it until it is closed. A source with an archive closes it
+with its backfill; a source without one (`icon_ogd`) fills a hole older
+than `refetch_hours` by interpolation or diurnal template (flags `1`/`3`,
+`N old hour(s) filled` in the message) at the next update, so the models
+go on after a day at the latest.
+
+## `forcing:<source>:forecast` is `failed`
+
+The multi-day forecast could not be fetched in its slot. Every later
+update tries again until one succeeds (a stored forecast older than a day
+counts as missing), so a transient failure heals itself within one
+update interval; `mblm forcing update <glacier.yml> <source> --forecast`
+fetches it at once. The historical data is unaffected (see
+`forcing:<source>`).
+
 ## `forcing:<source>:backfill` is `waiting` or `failed`
 
 `waiting`: days are still missing after the backfill, typically because

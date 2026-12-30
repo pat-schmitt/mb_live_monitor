@@ -32,7 +32,7 @@
 
 | Step | When (UTC, from `glacier.yml`) | Reads | Writes |
 |---|---|---|---|
-| 1 `forcing update <source>` | per source schedule, e.g. 03/09/15/21 | source API | `forcing/<source>/historical_climate.nc` (extended, newest wins), `future_climate.nc` (in the `forecast_at` slot), daily aggregates |
+| 1 `forcing update <source>` | per source schedule (default of the source, e.g. eight times a day for `icon_ogd`) | source API | `forcing/<source>/historical_climate.nc` (extended, newest wins), `future_climate.nc` (in the `forecast_at` slot), daily aggregates |
 | 1b `forcing backfill <source>` | per backfill schedule, when `backfill_interval_days` passed | source archive | the missing days of `historical_climate.nc` |
 | 2 `run historical <run>` | in `run daily`, 30 min after the first live update | newest valid state, complete historical forcing | one state per model step, `runs/<run>/smb/historical_smb.nc` (extended) |
 | 3 `run forecast <run>` | after 2 | newest state, historical + future forcing | `runs/<run>/smb/future_smb.nc` (replaced, previous archived) |
@@ -43,7 +43,8 @@
 `mblm run daily` runs 2 to 5 for every run of a glacier (`pipeline/`),
 the forcing steps run at their own times. Every step records its outcome
 in `status.json` (`monitoring/status.py`) under `forcing:<source>`,
-`forcing:<source>:backfill`, `run:<key>:historical`, `run:<key>:forecast`,
+`forcing:<source>:forecast`, `forcing:<source>:backfill`,
+`run:<key>:historical`, `run:<key>:forecast`,
 `run:<key>:import`, `figures` or `publish` with one of the states `ok`,
 `failed`, `waiting` (nothing to do yet: forcing incomplete, no new step;
 not an error), `stale`. A run with its own `python` interpreter has its
@@ -131,6 +132,28 @@ from a five-day forecast). The first state of a run comes from
   `ForcingFiles.load` refuses a window with missing time steps or missing
   values when it is loaded for a model (holes elsewhere in the file do
   not matter), `io/timeseries.coverage` reports gaps.
+* **Outage of a live source.** The live update asks the source from the
+  first hour of the last `refetch_hours` (a source attribute, default
+  48 h) that is missing or holds a substitute (flag `2`), so a missed
+  update is repaired by the next one. When the fetch fails, the hours
+  up to now are taken from the stored forecasts (`future_climate.nc`
+  and its archived copies, the newest forecast covering an hour wins;
+  `ForcingFiles.fill_from_forecasts`) and flagged `2`; the update is
+  then `waiting` with a message (visible in `mblm status`, the last
+  success stays the last real fetch), the models keep running on
+  forecast values, and the next successful fetch replaces the flagged
+  hours (`ForcingFiles.refetch_from`). When no forecast reaches the
+  current hour the update is `failed` and the hours stay missing for
+  the moment. A source with an archive gets them from its backfill; for
+  a source without one, the live update closes gaps older than
+  `refetch_hours` (which the provider cannot serve any more) by
+  interpolation or diurnal template (`ForcingFiles.fill_old_gaps`,
+  `forcing/fill.py`, flags `1`/`3`), so that a hole does not stop the
+  models for good. The forecast has its own status key
+  `forcing:<source>:forecast`; a failed forecast fetch makes the update
+  `failed` too, and the forecast is fetched again at every update while
+  the stored one is missing or older than a day
+  (`ForcingFiles.forecast_stale`), not only in the `forecast_at` slot.
 * Dated backups live in `archive/` directories and are pruned to the last
   N (`io/backups.py`). Archived forecasts are stamped with the start of
   the forecast they contain.

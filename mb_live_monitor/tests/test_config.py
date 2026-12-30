@@ -27,7 +27,12 @@ def test_example_config_loads(example_config_path, monkeypatch):
         "oggm__era5",
     ]
     assert config.live_forcing == ["icon_ogd"]
-    assert config.forcing["icon_ogd"].schedule == ["03:00", "09:00", "15:00", "21:00"]
+    # no schedule in the file: the source's default (eight times a day)
+    assert config.forcing["icon_ogd"].schedule == [
+        f"{h:02d}:30" for h in range(2, 24, 3)
+    ]
+    assert config.forcing["icon_ogd"].forecast_at == "02:30"
+    assert config.daily_run_time == "03:00"
     assert config.forcing["era5"].role == "backfill"
     assert config.forcing["era5"].backfill_interval_days == 7
     # empty defaults become None
@@ -180,6 +185,20 @@ def test_schedule_is_sorted(minimal_config):
     minimal_config["forcing"]["src"]["schedule"] = ["21:00", "03:00", "09:00"]
     config = GlacierConfig.from_dict(minimal_config)
     assert config.forcing["src"].schedule == ["03:00", "09:00", "21:00"]
+
+
+def test_schedule_defaults_to_the_source_default(minimal_config):
+    from mb_live_monitor.tests import dummies  # noqa: F401  (registers the dummies)
+
+    minimal_config["forcing"] = {"dummy_source": {}, "src": {}}
+    minimal_config["runs"] = [{"model": "dummy", "forcing": "dummy_source"}]
+    config = GlacierConfig.from_dict(minimal_config)
+    assert config.forcing["dummy_source"].schedule == ["03:00"]
+    assert config.forcing["src"].schedule == []  # unknown source: left empty
+    assert config.daily_run_time == "03:30"
+    minimal_config["forcing"]["dummy_source"] = {"schedule": ["12:00"]}
+    config = GlacierConfig.from_dict(minimal_config)
+    assert config.forcing["dummy_source"].schedule == ["12:00"]
 
 
 def test_env_expansion(monkeypatch):

@@ -16,10 +16,15 @@ elevation_bands:
   # path: an OGGM directory already on disk (no download)
 
 forcing:                    # keys are plugin names (mblm forcing list)
-  icon_ogd:                 # ICON-CH1 via MeteoSwiss OGD, runs 00/06/12/18 UTC
-    schedule: ["03:00", "09:00", "15:00", "21:00"]   # UTC, 3 h after each run
-    forecast_at: "03:00"    # fetch the multi-day forecast in this slot
-    start: 2026-10-01       # first day the historical file should cover
+  icon_ogd:                 # ICON-CH1 via MeteoSwiss OGD, a run every 3 h
+    # schedule: default, 2:30 h after each run (02:30, 05:30, ..., 23:30 UTC)
+    forecast_at: "02:30"    # fetch the 33 h forecast in this slot
+    # no start: the source has no archive, its file (and the runs driven
+    # by it) begins with the first live update; a start before that would
+    # leave the runs waiting for days no one can deliver
+    # options: {cell_index: 580035}   # pin a cell instead of the nearest centre
+    #                                 # (index in the grid of late 2026, a cell
+    #                                 # on the glacier tongue; check cache/point.json)
   era5:                     # reanalysis for the years before the live source;
     role: backfill          # a source from another distribution (an archive of
     schedule: ["04:30"]     # your own institute) is configured the same way

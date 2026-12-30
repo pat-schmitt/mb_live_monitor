@@ -17,6 +17,7 @@ from mb_live_monitor.exceptions import (
 )
 from mb_live_monitor.forcing.registry import register as register_source
 from mb_live_monitor.glacier.elevation_bands import ElevationBands
+from mb_live_monitor.io.netcdf import open_checked
 from mb_live_monitor.io.timeseries import ceil_step, floor_step
 from mb_live_monitor.paths import GlacierPaths
 from mb_live_monitor.pipeline.context import GlacierContext
@@ -252,6 +253,198 @@ def test_update_forcing_failure_is_recorded(ctx, monkeypatch):
     assert out.state == "failed" and "no connection" in out.message
     assert _step_state(ctx, "forcing:dummy_source") == "failed"
     assert not ctx.paths.historical_climate("dummy_source").exists()
+
+
+def test_update_forcing_outage_is_bridged_by_stored_forecasts(ctx, monkeypatch):
+    """The provider is down for some updates: the hours since the last
+    good fetch come from the forecast fetched earlier, flagged 2, and are
+    fetched again once the provider is back."""
+    from mb_live_monitor.forcing.fill import SOURCE, SUBSTITUTE
+
+    def boom(*args, **kwargs):
+        raise ForcingError("503 from the provider")
+
+    def at(when):
+        return property(lambda self: pd.Timestamp(when))
+
+    files = ctx.files("dummy_source")
+    first = update_forcing(ctx, "dummy_source", now=NOW.replace(hour=3))
+    assert first.ok and files.future.exists()
+    assert _step_state(ctx, "forcing:dummy_source:forecast") == "ok"
+
+    # the provider is down at the next update: six hours from the forecast,
+    # the step is `waiting` (visible, but the models go on)
+    with monkeypatch.context() as m:
+        m.setattr(dummies.DummySource, "fetch_latest", boom)
+        out = update_forcing(ctx, "dummy_source", now=NOW + pd.Timedelta("6h"))
+    assert out.state == "waiting", out.message
+    assert _step_state(ctx, "forcing:dummy_source") == "waiting"
+    assert ctx.status()["steps"]["forcing:dummy_source"]["last_success"] is not None
+    assert "fetch failed: 503" in out.message and "6 hour(s) taken" in out.message
+    assert (
+        out.details["hours_from_forecasts"] == 6 and "forecast_end" not in out.details
+    )
+    ds = open_checked(files.historical)
+    assert pd.Timestamp(ds.time.values[-1]) == NOW + pd.Timedelta("6h")
+    flags = ds["tas_filled"].sel(time=slice(NOW, None)).values.tolist()
+    assert flags == [SOURCE] + [SUBSTITUTE] * 6
+    assert ds["pr_filled"].dtype.kind == "i"
+    assert files.refetch_from(NOW - pd.Timedelta("48h")) == NOW + pd.Timedelta("1h")
+
+    # a forecast slot while down: the hours are bridged, but the forecast
+    # could not be fetched, which is a failure the operator must see
+    with monkeypatch.context() as m:
+        m.setattr(dummies.DummySource, "fetch_latest", boom)
+        m.setattr(dummies.DummySource, "fetch_forecast", boom)
+        out = update_forcing(ctx, "dummy_source", now=NOW + pd.Timedelta("15h"))
+    assert out.state == "failed" and "forecast failed: 503" in out.message
+    assert out.details["hours_from_forecasts"] == 9
+    assert _step_state(ctx, "forcing:dummy_source:forecast") == "failed"
+
+    # the provider is back: the flagged hours are fetched again and replaced
+    with monkeypatch.context() as m:
+        m.setattr(dummies.DummySource, "now", at(NOW + pd.Timedelta("18h")))
+        out = update_forcing(ctx, "dummy_source", now=NOW + pd.Timedelta("18h"))
+    assert out.state == "ok" and "fetch failed" not in out.message
+    assert out.details["n_replaced"] == 15 and out.details["n_added"] == 3
+    ds = open_checked(files.historical)
+    assert int(ds["tas_filled"].max()) == SOURCE
+    assert files.refetch_from(NOW - pd.Timedelta("48h")) == NOW + pd.Timedelta("18h")
+
+    # down again, and the stored forecasts end before now: failed
+    with monkeypatch.context() as m:
+        m.setattr(dummies.DummySource, "fetch_latest", boom)
+        m.setattr(dummies.DummySource, "fetch_forecast", boom)
+        out = update_forcing(ctx, "dummy_source", now=NOW + pd.Timedelta("8D"))
+    assert out.state == "failed" and "503" in out.message
+    assert "hour(s) taken from stored forecasts" in out.message
+    assert "step(s) behind" in out.message
+    assert _step_state(ctx, "forcing:dummy_source") == "failed"
+
+
+def test_forecast_retried_when_stale(ctx, monkeypatch):
+    """The forecast fetch fails in its slot: the next update fetches it."""
+
+    def boom(*args, **kwargs):
+        raise ForcingError("forecast storage busy")
+
+    files = ctx.files("dummy_source")
+    with monkeypatch.context() as m:
+        m.setattr(dummies.DummySource, "fetch_forecast", boom)
+        out = update_forcing(ctx, "dummy_source", now=NOW.replace(hour=3))
+    assert out.state == "failed" and "forecast failed" in out.message
+    assert not files.future.exists() and files.historical.exists()
+    assert _step_state(ctx, "forcing:dummy_source:forecast") == "failed"
+    # the next slot is not the forecast slot, but there is no forecast yet
+    out = update_forcing(ctx, "dummy_source", now=NOW.replace(hour=15))
+    assert out.state == "ok" and files.future.exists()
+    assert "forecast_end" in out.details
+    assert _step_state(ctx, "forcing:dummy_source:forecast") == "ok"
+    # a fresh forecast is not fetched again outside the slot
+    mtime = files.future.stat().st_mtime_ns
+    out = update_forcing(ctx, "dummy_source", now=NOW.replace(hour=15, minute=30))
+    assert out.ok and files.future.stat().st_mtime_ns == mtime
+    assert files.forecast_stale(NOW + pd.Timedelta("2D"))
+    assert not files.forecast_stale(NOW + pd.Timedelta("12h"))
+
+
+def test_update_forcing_waits_when_the_source_stays_behind(ctx, monkeypatch):
+    """A fetch that succeeds without reaching the current step is not ok."""
+    first = update_forcing(ctx, "dummy_source", now=NOW.replace(hour=3))
+    assert first.ok
+    files = ctx.files("dummy_source")
+    # the dummy source's data end at NOW; the stored forecast bridges the
+    # hours after it: ok with a note (the source's latency, not a problem)
+    out = update_forcing(ctx, "dummy_source", now=NOW + pd.Timedelta("3h"))
+    assert out.state == "ok" and "3 hour(s) taken" in out.message
+    # with only a short forecast to bridge, the file stays behind
+    files.future.unlink()
+    for old in files.forecast_files():
+        old.unlink()
+    original = dummies.DummySource.fetch_forecast
+    monkeypatch.setattr(
+        dummies.DummySource,
+        "fetch_forecast",
+        lambda self, point, variables, horizon="5D": original(
+            self, point, variables, horizon="4h"
+        ),
+    )
+    out = update_forcing(ctx, "dummy_source", now=NOW + pd.Timedelta("9h"))
+    assert out.state == "waiting" and "5 step(s) behind" in out.message
+    assert "1 hour(s) taken" in out.message and "fetch failed" not in out.message
+    assert _step_state(ctx, "forcing:dummy_source") == "waiting"
+
+
+def test_run_daily_reports_forcing_problems(ctx, monkeypatch):
+    import mb_live_monitor.pipeline.daily as daily_mod
+
+    pings = []
+    monkeypatch.setattr(
+        daily_mod, "ping", lambda url, **kw: pings.append((url, kw)) or True
+    )
+    ctx.config.healthcheck_url = "https://hc.example.org/ping/abc"
+    update_forcing(ctx, "dummy_source", now=NOW.replace(hour=3))
+    backfill(ctx, "dummy_source", now=NOW)
+    # a bridged outage within the grace period: the ping stays green
+    ctx.record("forcing:dummy_source", "waiting", message="fetch failed: 503")
+    result = run_daily(ctx, now=NOW.replace(hour=4), figures=False)
+    assert result.ok and pings[-1][1]["ok"] is True
+    # ... but not after a day without a successful fetch (last_success is
+    # wall-clock time, so the clock moves, not the pipeline's `now`)
+    real_now = daily_mod.utc_now()
+    monkeypatch.setattr(daily_mod, "utc_now", lambda: real_now + pd.Timedelta("2D"))
+    result = run_daily(ctx, now=NOW.replace(hour=4), figures=False)
+    assert not result.ok and pings[-1][1]["ok"] is False
+    assert result.forcing_problems == ["forcing:dummy_source: fetch failed: 503"]
+    assert "forcing:dummy_source: fetch failed: 503" in pings[-1][1]["message"]
+    assert "forcing:dummy_source" in result.summary()
+    # a failed forecast is reported at once
+    ctx.record("forcing:dummy_source", "ok")
+    ctx.record("forcing:dummy_source:forecast", "failed", message="503")
+    result = run_daily(ctx, now=NOW.replace(hour=4), figures=False)
+    assert result.forcing_problems == ["forcing:dummy_source:forecast: 503"]
+    # a waiting backfill (the archive lags) is normal, a failed one is not
+    ctx.record("forcing:dummy_source:forecast", "ok")
+    ctx.record("forcing:dummy_source:backfill", "waiting", message="7 day(s) missing")
+    result = run_daily(ctx, now=NOW.replace(hour=4), figures=False)
+    assert result.ok and result.forcing_problems == []
+    ctx.record("forcing:dummy_source:backfill", "failed", message="archive gone")
+    result = run_daily(ctx, now=NOW.replace(hour=4), figures=False)
+    assert result.forcing_problems == ["forcing:dummy_source:backfill: archive gone"]
+
+
+def test_update_forcing_fills_old_holes_of_a_source_without_archive(ctx, monkeypatch):
+    """A hole older than refetch_hours would stop the models for good."""
+    files = ctx.files("dummy_source")
+    first = update_forcing(ctx, "dummy_source", now=NOW.replace(hour=3))
+    assert first.ok
+    # a hole of four hours, three days old (refetch_hours of the dummy: 48)
+    ds = open_checked(files.historical)
+    hole = slice("2026-06-09T06:00", "2026-06-09T09:00")
+    ds["tas"].loc[{"time": hole}] = np.nan
+    ds.to_netcdf(files.historical)
+    assert len(files.gaps()) == 1
+    # a source with an archive leaves it to the backfill
+    out = update_forcing(ctx, "dummy_source", now=NOW + pd.Timedelta("3D"))
+    assert "hours_filled" not in out.details and len(files.gaps()) == 1
+    monkeypatch.setattr(dummies.DummySource, "supports_archive", False)
+    out = update_forcing(ctx, "dummy_source", now=NOW + pd.Timedelta("3D"))
+    assert out.details["hours_filled"] == 4
+    assert "4 old hour(s) filled" in out.message
+    assert files.gaps() == []
+    assert int(open_checked(files.historical)["tas_filled"].sel(time=hole).max()) == 1
+
+
+def test_update_forcing_crash_is_recorded(ctx, monkeypatch):
+    """A bug in a source leaves a failed status behind, not a traceback."""
+
+    def crash(*args, **kwargs):
+        raise KeyError("forecast:horizon")
+
+    monkeypatch.setattr(dummies.DummySource, "fetch_latest", crash)
+    out = update_forcing(ctx, "dummy_source", now=NOW)
+    assert out.state == "failed" and "KeyError" in out.message
+    assert _step_state(ctx, "forcing:dummy_source") == "failed"
 
 
 # ------------------------------------------------------------------- runs
@@ -512,11 +705,16 @@ def test_run_daily_and_cli(tmp_path, capsys, monkeypatch):
 
     assert main(["forcing", "update", *args, "dummy_source", "--forecast"]) == 0
     out = capsys.readouterr().out
-    assert out.startswith("forcing dummy_source: ok")
+    # the dummy's data end in June 2026: behind the real clock, hence waiting
+    assert out.startswith("forcing dummy_source: waiting (")
+    assert "step(s) behind" in out
     assert main(["forcing", "backfill", *args, "dummy_source"]) == 0
     capsys.readouterr()
 
     ctx = GlacierContext(config, paths)
+    # the daily run reports a live source that never succeeded; here it is
+    # only the dummy behind the real clock, so mark it good first
+    ctx.record("forcing:dummy_source", "ok")
     result = run_daily(ctx, now=NOW)
     assert result.ok, result.summary()
     assert [(o.label, o.state) for o in result.outcomes] == [

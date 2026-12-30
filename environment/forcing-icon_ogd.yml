@@ -2,11 +2,14 @@
 #
 #   mamba env update -n mb_live_monitor -f environment/forcing-icon_ogd.yml
 #
-# Status: placeholder. The dependency list is completed in the ICON
-# integration PR (GRIB2 decoding with ecCodes, HTTP range requests).
+# Optional. The source reads single grid cells from the GRIB2 files with
+# range requests and decodes them in numpy (whole files too, with the
+# option `method: full`); ecCodes is only used as the fallback decoder
+# for files whose packing the built-in reader does not handle.
 name: mb_live_monitor
 channels:
   - conda-forge
 dependencies:
   - eccodes
   - python-eccodes
+  - jasper<4.3   # eccodes on conda-forge links libjasper.so.7, gone in 4.3
