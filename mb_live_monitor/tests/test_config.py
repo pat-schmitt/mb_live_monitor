@@ -31,8 +31,9 @@ def test_example_config_loads(example_config_path, monkeypatch):
     assert config.forcing["icon_ogd"].schedule == [
         f"{h:02d}:30" for h in range(2, 24, 3)
     ]
-    assert config.forcing["icon_ogd"].forecast_at == "02:30"
-    assert config.daily_run_time == "03:00"
+    assert config.forcing["icon_ogd"].forecast_at == "05:30"
+    assert config.forcing["icon_ogd"].options == {"forecast_collection": "icon-ch2"}
+    assert config.daily_run_time == "06:30"  # set explicitly, after the forecast
     assert config.forcing["era5"].role == "backfill"
     assert config.forcing["era5"].backfill_interval_days == 7
     # empty defaults become None
