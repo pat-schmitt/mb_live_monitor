@@ -46,6 +46,69 @@ def test_dummy_source_fetches():
     assert archive.time.size == 25
 
 
+def test_option_helpers(caplog):
+    class Strict(DummySource):
+        name = "strict_dummy"
+        known_options = frozenset({"workers", "ratio", "flag", "mode", "now"})
+
+    with caplog.at_level("WARNING"):
+        Strict(ForcingConfig(options={"typo": 1}))
+    assert "unknown option(s) ['typo']" in caplog.text
+    caplog.clear()
+    DummySource(ForcingConfig(options={"typo": 1}))  # no known_options: silent
+    assert caplog.text == ""
+
+    source = Strict(
+        ForcingConfig(
+            options={"workers": "4", "ratio": "0.5", "flag": "no", "mode": "fast"}
+        )
+    )
+    assert source.int_option("workers", 1, minimum=1) == 4
+    assert source.int_option("missing", 7) == 7
+    assert source.float_option("ratio", None) == 0.5
+    assert source.float_option("missing", None) is None
+    assert source.float_option("ratio", None, minimum=0.5) == 0.5
+    with pytest.raises(ForcingError, match="greater than 0.5"):
+        source.float_option("ratio", None, minimum=0.5, exclusive=True)
+    with pytest.raises(ForcingError, match="at least 1"):
+        source.float_option("ratio", None, minimum=1)
+    assert source.bool_option("flag", True) is False
+    assert source.bool_option("missing", True) is True
+    assert source.str_option("mode", "slow", choices=("fast", "slow")) == "fast"
+    assert source.str_option("missing", "slow") == "slow"
+
+    bad = Strict(
+        ForcingConfig(
+            options={"workers": 0, "ratio": "x", "flag": "maybe", "mode": "warp"}
+        )
+    )
+    with pytest.raises(ForcingError, match="at least 1"):
+        bad.int_option("workers", 1, minimum=1)
+    with pytest.raises(ForcingError, match="needs a number"):
+        bad.float_option("ratio", None)
+    with pytest.raises(ForcingError, match="true or false"):
+        bad.bool_option("flag", True)
+    with pytest.raises(ForcingError, match="one of fast, slow"):
+        bad.str_option("mode", "slow", choices=("fast", "slow"))
+    with pytest.raises(ForcingError, match="whole number"):
+        Strict(ForcingConfig(options={"workers": 2.5})).int_option("workers", 1)
+
+
+def test_check_output_with_gaps():
+    hours = pd.DatetimeIndex(
+        ["2026-01-01T00:00", "2026-01-01T01:00", "2026-01-01T04:00"]
+    )
+    with_hole = synthetic_hourly(hours)
+    assert DummySource.check_output(with_hole, ["tas"], gaps_ok=True) is with_hole
+    two = synthetic_hourly(hours[[0, 2]])
+    with pytest.raises(ForcingError, match="time step"):
+        DummySource.check_output(two, ["tas"])
+    assert DummySource.check_output(two, ["tas"], gaps_ok=True) is two
+    odd = synthetic_hourly(pd.DatetimeIndex(["2026-01-01T00:00", "2026-01-01T01:30"]))
+    with pytest.raises(ForcingError, match="time step"):
+        DummySource.check_output(odd, ["tas"], gaps_ok=True)
+
+
 def test_check_variables():
     source = DummySource()
     assert source.check_variables(["tas"]) == ["tas"]

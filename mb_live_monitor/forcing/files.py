@@ -24,12 +24,39 @@ import pandas as pd
 import xarray as xr
 
 from ..exceptions import DataFileError, ForcingError
-from ..io.backups import dated_backup, prune_dated
+from ..io.backups import dated_backup, list_dated, prune_dated
 from ..io.netcdf import MergeResult, append_timeseries, open_checked, write_netcdf
 from ..io.timeseries import TIME, Coverage, coverage, find_gaps, to_daily, to_index
 from ..paths import GlacierPaths
 from . import variables as canon
-from .fill import FLAG_SUFFIX, INSERTED_FLAGS, flagged_gaps
+from .fill import (
+    ALSO_FILLED,
+    FLAG_ATTRS,
+    FLAG_SUFFIX,
+    INSERTED_FLAGS,
+    INTERPOLATED,
+    MISSING,
+    SUBSTITUTE,
+    TEMPLATE,
+    fill_gaps,
+    flag_name,
+    flagged_gaps,
+)
+
+#: global attributes that describe the newest data and follow every update
+#: (the others, e.g. the reference height, stay as the first write set them)
+REFRESHED_ATTRS: tuple[str, ...] = (
+    "source",
+    "collection",
+    "runs",
+    "grid_uuid",
+    "cell_height",
+    "height_adjusted_from",
+    "ref_index",
+    "ref_lat",
+    "ref_lon",
+    "ref_distance_m",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +113,7 @@ class ForcingFiles:
             canon.apply_attrs(ds),
             required_vars=self.variables,
             int_fill=INSERTED_FLAGS,
+            refresh_attrs=REFRESHED_ATTRS,
         )
         return result
 
@@ -107,6 +135,180 @@ class ForcingFiles:
         write_netcdf(canon.apply_attrs(ds), self.future)
         logger.info("%s: forecast replaced (%d steps)", self.source, ds[TIME].size)
         return self.future
+
+    # ------------------------------------------------ outage: stored forecasts
+
+    def forecast_files(self) -> list[Path]:
+        """The current forecast file and its archived copies, newest first."""
+        files = [self.future] if self.future.exists() else []
+        files += reversed(
+            list_dated(self.archive_dir, self.future.stem, self.future.suffix)
+        )
+        return files
+
+    def fill_from_forecasts(
+        self, until: pd.Timestamp | str, *, lookback: pd.Timedelta | str = "7D"
+    ) -> MergeResult | None:
+        """Close the holes of ``historical_climate.nc`` up to ``until`` with
+        the stored forecasts (the newest forecast covering an hour wins).
+
+        This is what keeps the file growing when the live source is down:
+        the hours a forecast fetched earlier predicted for now. They are
+        flagged ``2`` (``<name>_filled``, a substitute run of the same
+        source) and carry the forecast's ``lead`` when it has one, so the
+        next update asks the source for them again
+        (:meth:`refetch_from`). Only the holes within ``lookback`` before
+        ``until`` are considered. Returns the merge result, or None when
+        there was nothing to fill or no forecast covers the holes.
+        """
+        until = pd.Timestamp(until)
+        step = pd.Timedelta(self.time_step)
+        ds = self._open()
+        if ds is None:
+            return None
+        cov = coverage(ds, self.time_step)
+        first = max(cov.start, until - pd.Timedelta(lookback))
+        if until <= cov.end and not cov.gaps:
+            return None
+        wanted = pd.date_range(first, until, freq=step).difference(to_index(ds))
+        if wanted.empty:
+            return None
+        pieces: list[xr.Dataset] = []
+        remaining = wanted
+        for path in self.forecast_files():
+            if remaining.empty:
+                break
+            try:
+                fc = open_checked(path, required_vars=self.variables)
+            except DataFileError as exc:
+                logger.warning(
+                    "%s: forecast %s unusable: %s", self.source, path.name, exc
+                )
+                continue
+            take = remaining.intersection(to_index(fc))
+            if take.empty:
+                continue
+            pieces.append(fc.sel({TIME: take}))
+            remaining = remaining.difference(take)
+        if not pieces:
+            return None
+        piece = xr.concat(pieces, dim=TIME, data_vars="all", join="outer").sortby(TIME)
+        piece.attrs = {}
+        # integer columns a forecast may lack became float with NaN: fill them
+        for name in list(piece.data_vars):
+            if name in INSERTED_FLAGS or str(name).endswith(FLAG_SUFFIX):
+                fill = INSERTED_FLAGS.get(str(name), 0)
+                dtype = np.int16 if name in INSERTED_FLAGS else np.int8
+                piece[name] = piece[name].fillna(fill).astype(dtype)
+        names = list(self.variables) + [v for v in ALSO_FILLED if v in piece.data_vars]
+        for name in names:
+            flag = flag_name(name)
+            present = np.isfinite(piece[name].values)
+            flags = np.where(present, SUBSTITUTE, MISSING).astype(np.int8)
+            piece[flag] = (TIME, flags)
+            piece[flag].attrs.update(FLAG_ATTRS)
+        result = self.update_historical(piece)
+        logger.warning(
+            "%s: %d hour(s) up to %s taken from stored forecasts (flag %d)",
+            self.source,
+            piece[TIME].size,
+            piece[TIME].values[-1],
+            SUBSTITUTE,
+        )
+        return result
+
+    def fill_old_gaps(
+        self, before: pd.Timestamp | str, *, max_interp: int = 6, search_days: int = 7
+    ) -> int:
+        """Close the gaps that end before ``before`` by interpolation or
+        diurnal template (:func:`~mb_live_monitor.forcing.fill.fill_gaps`).
+
+        For a live source without an archive: hours older than what the
+        provider still serves cannot be fetched any more, and a hole would
+        stop the models for good. Gaps of up to ``max_interp`` steps are
+        interpolated (flag ``1``), longer ones take the diurnal template of
+        the surrounding ``search_days`` (flag ``3``); hours the template
+        cannot fill stay missing (flag ``4``). Returns the number of hours
+        written (0 when there was nothing to do or no file).
+        """
+        before = pd.Timestamp(before)
+        ds = self._open()
+        if ds is None:
+            return 0
+        old_gaps = [(a, b) for a, b in self._gaps_of(ds) if b < before]
+        if not old_gaps:
+            return 0
+        step = pd.Timedelta(self.time_step)
+        old = ds.sel({TIME: slice(None, before - step)})
+        filled = fill_gaps(
+            old,
+            step=step,
+            max_interp=max_interp,
+            search_days=search_days,
+            variables=self.variables,
+        )
+        # only the hours of the gaps (missing stamps and rows with a hole)
+        stamps = to_index(filled)
+        wanted = np.zeros(stamps.size, dtype=bool)
+        for a, b in old_gaps:
+            wanted |= (stamps >= a) & (stamps <= b)
+        if not wanted.any():
+            return 0
+        piece = filled.isel({TIME: np.flatnonzero(wanted)})
+        piece.attrs = {}
+        result = self.update_historical(piece)
+        logger.warning(
+            "%s: %d hour(s) before %s filled by interpolation or template "
+            "(flags %d/%d); the source cannot provide them any more",
+            self.source,
+            piece[TIME].size,
+            before,
+            INTERPOLATED,
+            TEMPLATE,
+        )
+        return result.n_added + result.n_replaced
+
+    def refetch_from(self, horizon_start: pd.Timestamp | str) -> pd.Timestamp | None:
+        """Where the next live update should ask the source from.
+
+        The first hour from ``horizon_start`` on that is missing or holds a
+        substitute (flag ``2``: a value from a stored forecast, which the
+        source can replace once it is back), else the last hour of the
+        file; None without a file. Other flags (interpolated, template,
+        missing) are the source's own verdict and are not asked again.
+        """
+        ds = self._open()
+        if ds is None:
+            return None
+        horizon_start = pd.Timestamp(horizon_start)
+        cov = coverage(ds, self.time_step)
+        # a gap that starts before the horizon and reaches into it counts
+        # from the horizon on
+        candidates = [max(a, horizon_start) for a, b in cov.gaps if b >= horizon_start]
+        index = to_index(ds)
+        flagged = np.zeros(index.size, dtype=bool)
+        for name in self.variables:
+            flag = flag_name(name)
+            if flag in ds.data_vars and ds[flag].ndim == 1:
+                flagged |= np.asarray(ds[flag].values == SUBSTITUTE)
+        hit = index[flagged & (index >= horizon_start)]
+        if hit.size:
+            candidates.append(hit[0])
+        return min(candidates) if candidates else cov.end
+
+    def forecast_stale(
+        self, now: pd.Timestamp | str, *, max_age: pd.Timedelta | str = "1D"
+    ) -> bool:
+        """Is the stored forecast missing, unreadable or older than
+        ``max_age`` (its first hour before ``now - max_age``)? Then an
+        update outside the forecast slot should fetch one."""
+        if not self.future.exists():
+            return True
+        start = self._forecast_start()
+        if start is None:
+            return True
+        first = pd.Timestamp(start).tz_convert(None)
+        return first < pd.Timestamp(now) - pd.Timedelta(max_age)
 
     def _forecast_start(self) -> datetime | None:
         """Start of the current forecast as aware UTC datetime (None if unreadable)."""

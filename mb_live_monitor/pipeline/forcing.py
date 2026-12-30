@@ -83,13 +83,32 @@ def update_forcing(
 ) -> ForcingOutcome:
     """Fetch the newest data of ``source_name`` and extend the forcing files.
 
-    1. ``fetch_latest`` from the last stored hour on (the source may return
-       more; overlapping hours are replaced) -> ``historical_climate.nc``;
-    2. when due (``forecast_at``) or ``forecast=True``: ``fetch_forecast``
-       -> ``future_climate.nc`` (previous one archived);
-    3. derive the daily files.
+    1. ``fetch_latest`` from the last stored hour on, or from the first
+       hour within the source's ``refetch_hours`` that is missing or
+       flagged (the source may return more; overlapping hours are
+       replaced) -> ``historical_climate.nc``;
+    2. the hours up to now that are still missing (the fetch failed, or
+       the provider no longer has the runs) are taken from the stored
+       forecasts, flagged as substitutes (``ForcingFiles.fill_from_forecasts``);
+    3. when due (``forecast_at``), when the stored forecast is older than a
+       day, or with ``forecast=True``: ``fetch_forecast`` ->
+       ``future_climate.nc`` (previous one archived);
+    4. derive the daily files.
 
-    Gaps are reported, not fixed: that is the job of :func:`backfill`.
+    Older gaps are reported, not fixed: that is the job of :func:`backfill`.
+    For a source without an archive, gaps older than ``refetch_hours``
+    (which the provider cannot serve any more) are closed by interpolation
+    or diurnal template instead (``ForcingFiles.fill_old_gaps``, flags
+    ``1``/``3``), so that a hole does not stop the models for good.
+    The outcome is ``ok`` when the fetch succeeded and the file reaches the
+    current hour (the last hours may come from the stored forecasts when
+    the source's latency leaves them open; the message says so);
+    ``waiting`` when the fetch failed but the stored forecasts bridged the
+    hours, or the file stays behind the current hour (the models go on,
+    the problem is visible, the last success stays the last complete
+    fetch); ``failed`` when a fetch failed and the hours stay missing, or
+    the forecast could not be fetched. The forecast is recorded under its
+    own key ``forcing:<source>:forecast``.
     """
     now = pd.Timestamp(now) if now is not None else utc_now()
     step = f"forcing:{source_name}"
@@ -99,43 +118,125 @@ def update_forcing(
         # no live feed: the backfill step is the one that extends its file
         logger.info("%s: role 'backfill', nothing to update live", source_name)
         return ForcingOutcome(source_name, "skipped", "role 'backfill'")
+    errors: list[str] = []
     try:
         source = ctx.source(source_name)
         files = ctx.files(source_name)
         point = source.grid_point(ctx.config.lat, ctx.config.lon)
-        last = files.coverage()
-        since = last.end if last is not None else None
-        ds = source.fetch_latest(point, files.variables, since=since)
-        result = files.update_historical(ds)
-        details.update(
-            {
-                "end": str(result.dataset.time.values[-1])[:16],
-                "n_added": result.n_added,
-                "n_replaced": result.n_replaced,
-            }
-        )
-        want_forecast = forecast if forecast is not None else forecast_due(cfg, now)
+        step_td = pd.Timedelta(source.time_step)
+        now_step = now.floor(step_td)
+        since = files.refetch_from(now_step - pd.Timedelta(hours=source.refetch_hours))
+        try:
+            ds = source.fetch_latest(point, files.variables, since=since)
+            result = files.update_historical(ds)
+            details.update(
+                {
+                    "end": str(result.dataset.time.values[-1])[:16],
+                    "n_added": result.n_added,
+                    "n_replaced": result.n_replaced,
+                }
+            )
+        except MBLMError as exc:
+            logger.error("%s: fetching the newest data failed: %s", source_name, exc)
+            errors.append(f"fetch failed: {exc}")
+        # the forecast: in its slot, on request, or when the stored one is
+        # older than a day (the slot's fetch failed or was skipped)
+        if forecast is not None:
+            want_forecast = forecast
+        else:
+            want_forecast = forecast_due(cfg, now) or (
+                cfg.forecast_at is not None and files.forecast_stale(now)
+            )
+        forecast_failed = False
         if want_forecast and source.supports_forecast:
-            fc = source.fetch_forecast(point, files.variables)
-            files.replace_future(fc)
-            details["forecast_end"] = str(fc.time.values[-1])[:16]
+            # the forecast has its own status key: a failed forecast must
+            # not hide that the historical data is fine, and vice versa
+            try:
+                fc = source.fetch_forecast(point, files.variables)
+                files.replace_future(fc)
+                details["forecast_end"] = str(fc.time.values[-1])[:16]
+                ctx.record(
+                    f"{step}:forecast",
+                    "ok",
+                    details={"forecast_end": details["forecast_end"]},
+                )
+            except MBLMError as exc:
+                logger.error("%s: fetching the forecast failed: %s", source_name, exc)
+                errors.append(f"forecast failed: {exc}")
+                forecast_failed = True
+                ctx.record(f"{step}:forecast", "failed", message=str(exc))
         elif want_forecast:
             logger.info("%s: source provides no forecast", source_name)
+        # what the live fetch left open up to now: the stored forecasts
+        # (after the forecast fetch, so that a fresh one can serve too)
+        filled = files.fill_from_forecasts(now_step)
+        if filled is not None:
+            details["hours_from_forecasts"] = filled.n_added + filled.n_replaced
+        # holes the provider cannot close any more (no archive, older than
+        # what it still serves) would stop the models for good
+        refetch_td = pd.Timedelta(hours=source.refetch_hours)
+        if not source.supports_archive:
+            repaired = files.fill_old_gaps(now_step - refetch_td)
+            if repaired:
+                details["hours_filled"] = repaired
         files.write_daily()
+        cov = files.coverage()
+        if cov is None:
+            raise ForcingError(errors[0] if errors else "no data")
+        details["end"] = str(cov.end)[:16]
         missing = files.missing_days(cfg.start)
         missing = [d for d in missing if d < now.normalize()]
         details["missing_days"] = len(missing)
+        notes: list[str] = []
         if missing:
             details["first_missing_day"] = str(missing[0].date())
-            message = f"{len(missing)} day(s) with gaps; backfill pending"
+            notes.append(f"{len(missing)} day(s) with gaps; backfill pending")
+        if "hours_from_forecasts" in details:
+            notes.append(
+                f"{details['hours_from_forecasts']} hour(s) taken from stored forecasts"
+            )
+        if "hours_filled" in details:
+            notes.append(
+                f"{details['hours_filled']} old hour(s) filled by interpolation "
+                f"or template"
+            )
+        # the file has to reach the current step for the update to count
+        horizon = now_step - refetch_td
+        recent = [
+            max(a, horizon)
+            for a, b in files.gaps(until=now_step - step_td)
+            if b >= horizon
+        ]
+        # within the source's latency the file may legitimately lag
+        allowed_lag = max(step_td, pd.Timedelta(source.latency))
+        behind = cov.end < now_step - allowed_lag
+        if behind:
+            lag = int((now_step - cov.end) / step_td)
+            details["steps_behind"] = lag
+            notes.append(f"file ends at {str(cov.end)[:16]}, {lag} step(s) behind")
+        elif recent:
+            notes.append(f"{len(recent)} recent gap(s)")
+        message = "; ".join(errors + notes)
+        if forecast_failed or (errors and (recent or behind)):
+            state = "failed"
+        elif errors or behind or recent:
+            # an outage bridged by the stored forecasts, or a file that does
+            # not reach the current step: visible as a problem, the last
+            # success stays the last complete fetch
+            state = "waiting"
         else:
-            message = None
-        ctx.record(step, "ok", message=message, details=details)
-        return ForcingOutcome(source_name, "ok", message or "", details)
+            state = "ok"
+        ctx.record(step, state, message=message or None, details=details)
+        return ForcingOutcome(source_name, state, message, details)
     except MBLMError as exc:
         logger.error("%s: update failed: %s", source_name, exc)
         ctx.record(step, "failed", message=str(exc), details=details)
         return ForcingOutcome(source_name, "failed", str(exc), details)
+    except Exception as exc:  # a bug must still leave a status behind
+        logger.exception("%s: update crashed", source_name)
+        message = f"{type(exc).__name__}: {exc}"
+        ctx.record(step, "failed", message=message, details=details)
+        return ForcingOutcome(source_name, "failed", message, details)
 
 
 # ----------------------------------------------------------------- backfill

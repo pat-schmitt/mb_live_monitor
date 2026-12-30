@@ -98,6 +98,9 @@ class DummySource(ForcingSource):
             if since is not None
             else self.now - pd.Timedelta(hours=lookback)
         )
+        # the dummy's data end at `now`: asked for later hours it serves
+        # its last hour again (a provider with nothing new yet)
+        start = min(start, self.now)
         ds = self._make(pd.date_range(start, self.now, freq="1h"), variables)
         ds.attrs.update(point.as_attrs())
         return ds

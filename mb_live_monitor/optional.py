@@ -24,7 +24,8 @@ from .exceptions import MissingDependencyError
 #: Keep in sync with pyproject.toml, environment/ and docs/installation.md.
 EXTRAS: dict[str, tuple[str, str]] = {
     "icon_ogd": (
-        "forcing source 'icon_ogd' (ICON-CH1 via MeteoSwiss OGD)",
+        "ecCodes fallback decoder of the forcing source 'icon_ogd' "
+        "(ICON-CH1 via MeteoSwiss OGD)",
         "environment/forcing-icon_ogd.yml",
     ),
     "era5": ("forcing source 'era5'", "environment/forcing-era5.yml"),

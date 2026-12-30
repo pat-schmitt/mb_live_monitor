@@ -26,7 +26,7 @@ dependencies = [
 # page in docs/; keep the three in sync (see docs/installation.md).
 [project.optional-dependencies]
 # forcing sources
-icon_ogd = ["eccodes"]            # completed in the ICON integration PR
+icon_ogd = ["eccodes"]            # optional fallback decoder only
 era5 = []                         # decided in the ERA5 PR
 # models: pins must match environment/model-*.yml and docs/models/*.md
 oggm = [
@@ -57,7 +57,12 @@ Repository = "https://github.com/pat-schmitt/mb_live_monitor"
 include = ["mb_live_monitor*"]
 
 [tool.setuptools.package-data]
-"mb_live_monitor.tests" = ["data/*.nc", "data/*.csv", "data/README.md"]
+"mb_live_monitor.tests" = [
+    "data/*.nc",
+    "data/*.csv",
+    "data/README.md",
+    "data/icon_ogd/*.head",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["mb_live_monitor/tests"]

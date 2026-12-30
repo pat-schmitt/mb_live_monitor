@@ -42,6 +42,13 @@ def render_glacier(
     lock = config.id
     lines = [f"# --- {config.id} ({config.name}) ---"]
     for name, source in config.forcing.items():
+        if not source.schedule:
+            # no schedule and no plugin default found (the source did not
+            # import here): say so instead of silently rendering nothing
+            lines.append(
+                f"# {name}: no schedule; set forcing.{name}.schedule or install "
+                f"the source's package here (mblm forcing list)"
+            )
         for when in source.schedule:
             note = ""
             if source.role == "backfill":

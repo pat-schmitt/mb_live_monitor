@@ -12,5 +12,5 @@
 | Time step | 1 hour |
 | State | snow/ice column per elevation band |
 
-The vendored copy of COSIPY that used to live in this repository was
-removed; COSIPY is installed as a dependency like OGGM.
+COSIPY is installed as a pinned dependency like OGGM; no model code lives
+in this repository.

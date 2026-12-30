@@ -21,8 +21,8 @@ mamba env create -f environment/base.yml
 mamba activate mb_live_monitor
 pip install -e . --no-deps
 
-# optional parts, pick what you need (see docs/installation.md)
-mamba env update -n mb_live_monitor -f environment/forcing-icon_ogd.yml
+# optional parts, pick what you need (see docs/installation.md); the
+# ICON source works with the base environment
 mamba env update -n mb_live_monitor -f environment/model-oggm.yml
 
 mblm config validate examples/glaciers/hintereisferner.yml

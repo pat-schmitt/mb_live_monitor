@@ -4,7 +4,7 @@
 
 | Command | What it does | Status key |
 |---|---|---|
-| `mblm forcing update <glacier.yml> <source>` | fetch the newest data of a live source, extend `historical_climate.nc`, fetch the multi-day forecast in the `forecast_at` slot (or with `--forecast`), derive the daily files, report remaining gaps | `forcing:<source>` |
+| `mblm forcing update <glacier.yml> <source>` | fetch the newest data of a live source, extend `historical_climate.nc`, fetch the multi-day forecast in the `forecast_at` slot (or with `--forecast`, or when the stored forecast is older than a day), derive the daily files, report remaining gaps; when the fetch fails, bridge the hours up to now from the stored forecasts (`waiting`) | `forcing:<source>`, `forcing:<source>:forecast` |
 | `mblm forcing backfill <glacier.yml> <source>` | close the gaps of `historical_climate.nc` from the source's archive, from `forcing.<source>.start` (or `--from`) on; skipped when `backfill_interval_days` has not passed (`--force` overrides) | `forcing:<source>:backfill` |
 | `mblm run daily <glacier.yml>` | for every run: historical run then forecast run (computed) or import (imported), then the figures of all runs and their publication; `--run <key>` restricts the runs | `run:<key>:historical`, `run:<key>:forecast`, `run:<key>:import`, `figures`, `publish` |
 
@@ -45,8 +45,11 @@ the package's own.
 * Everything runs in **UTC**. The generated crontab starts with
   `CRON_TZ=UTC`.
 * Each forcing source has its own `schedule` in `glacier.yml`, chosen from
-  the product's update cycle (for ICON-CH1: runs at 00/06/12/18 UTC,
-  available about 1.5-2 h later, so updates at 03/09/15/21 UTC).
+  the product's update cycle (for ICON-CH1 via `icon_ogd`: runs every
+  3 h, complete about 2 h later, so the default is eight updates a day at
+  02:30, 05:30, ..., 23:30 UTC; the storage keeps a run for 24 h only, so
+  frequent updates leave more chances to repair a missed one). Without a
+  `schedule` the source's `default_schedule` is used.
 * The forecast is fetched in the update that belongs to the `forecast_at`
   slot (the latest scheduled time at or before the invocation); without
   `forecast_at` every update fetches it.
@@ -126,7 +129,12 @@ Optional: when `healthcheck_url` is set, `mblm run daily` signals its
 outcome at the end (`monitoring/healthcheck.py`): a GET to the URL when no
 step failed, a POST of the failed steps and their messages to `<url>/fail`
 otherwise (the healthchecks.io convention; any service that accepts a
-plain GET works for the success case). A `waiting` step is not a failure.
+plain GET works for the success case). A `waiting` run step is not a
+failure. The forcing steps run at their own times; their state in
+`status.json` is read at the end of the daily run, and a live source
+that is `failed`, or whose live update is `waiting` without a success
+for more than a day (an outage bridged by the stored forecasts), is
+posted as a failure too; a `waiting` backfill is normal and not posted.
 The service raises the alarm when the daily ping stays away, which also
 covers a crashed host or a broken crontab. A failed ping is logged and
 never stops the pipeline. E-mail alerting is not decided yet.

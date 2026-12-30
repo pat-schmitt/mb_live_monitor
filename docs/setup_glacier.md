@@ -83,10 +83,13 @@ again). The command is safe to repeat.
 
 ## 3. Initial forcing
 
-Set `forcing.<source>.start` to the first day the run should cover and
-build `historical_climate.nc` with `mblm forcing backfill my_glacier.yml
-<source> --force` (from the source's own archive, or a separate archive
-source for runs driven by it); then let the live updates take over.
+For a source with an archive, set `forcing.<source>.start` to the first
+day the run should cover and build `historical_climate.nc` with `mblm
+forcing backfill my_glacier.yml <source> --force`; then let the live
+updates take over. For a live-only source (`icon_ogd`: the provider keeps
+a day of data) leave `start` unset: the file and the runs driven by it
+begin with the first live update, a `start` before that would leave the
+runs waiting for days no one can deliver.
 
 ## 4. Calibrate and create the first state
 

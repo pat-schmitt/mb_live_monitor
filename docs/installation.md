@@ -31,17 +31,17 @@ Add each option with `mamba env update -n mb_live_monitor -f <file>`.
 
 | Option | Kind | Environment file | Status |
 |---|---|---|---|
-| `icon_ogd` | forcing | `environment/forcing-icon_ogd.yml` | placeholder, completed in the ICON PR |
+| `icon_ogd` | forcing | `environment/forcing-icon_ogd.yml` | works with the base environment alone (GRIB2 cells are decoded in numpy); the file adds ecCodes as the fallback decoder for other packings, see `docs/forcing/icon_ogd.md` |
 | `era5` | forcing | `environment/forcing-era5.yml` | placeholder, decided in the ERA5 PR |
 | `oggm` | model | `environment/model-oggm.yml` | pinned to OGGM commit `d2d4170` (2026-08-11), see `docs/models/oggm.md` |
 | `cosipy` | model | `environment/model-cosipy.yml` | placeholder, pin to be decided |
 | `viz` | figures | `environment/viz.yml` | Plotly for the interactive HTML/JSON figures; the PNG figures need only the base |
 | `docs` | development | `environment/docs.yml` | Sphinx, only for building the documentation site locally (section 6) |
 
-Example for a glacier run with OGGM on ICON data:
+Example for a glacier run with OGGM on ICON data (the ICON source itself
+needs nothing beyond the base environment):
 
 ```bash
-mamba env update -n mb_live_monitor -f environment/forcing-icon_ogd.yml
 mamba env update -n mb_live_monitor -f environment/model-oggm.yml
 ```
 

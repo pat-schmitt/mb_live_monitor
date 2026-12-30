@@ -38,6 +38,8 @@ class DailyOutcome:
     outcomes: list[Outcome] = field(default_factory=list)
     #: None: no health check configured; else whether the ping was received
     healthcheck: bool | None = None
+    #: forcing steps in trouble (``key: message``), from ``status.json``
+    forcing_problems: list[str] = field(default_factory=list)
 
     @property
     def failed(self) -> list[Outcome]:
@@ -49,7 +51,7 @@ class DailyOutcome:
 
     @property
     def ok(self) -> bool:
-        return not self.failed
+        return not self.failed and not self.forcing_problems
 
     def summary(self) -> str:
         lines = []
@@ -58,6 +60,7 @@ class DailyOutcome:
             if o.message:
                 text += f" ({o.message})"
             lines.append(text)
+        lines.extend(self.forcing_problems)
         return "\n".join(lines)
 
 
@@ -194,8 +197,48 @@ def run_daily(
             pub = publish(ctx)
             if pub.state != "skipped":
                 outcome.outcomes.append(pub)
+    outcome.forcing_problems = forcing_problems(ctx)
     url = ctx.config.healthcheck_url
     if healthcheck and url:
-        failed = "\n".join(f"{o.label}: {o.message}" for o in outcome.failed)
-        outcome.healthcheck = ping(url, ok=outcome.ok, message=failed or None)
+        failed = [f"{o.label}: {o.message}" for o in outcome.failed]
+        failed += outcome.forcing_problems
+        outcome.healthcheck = ping(
+            url, ok=outcome.ok, message="\n".join(failed) or None
+        )
     return outcome
+
+
+#: a live source may be bridged by its stored forecasts for this long
+#: before the daily health check reports it
+FORCING_GRACE = pd.Timedelta("1D")
+
+
+def forcing_problems(ctx: GlacierContext, now: pd.Timestamp | None = None) -> list[str]:
+    """Forcing steps that the daily health check should report.
+
+    The forcing steps run at their own times and record their state in
+    ``status.json``; the models still run on bridged hours, so without
+    this the daily ping would stay green through a provider outage. A
+    forcing step counts when it is ``failed``, or when it is the live
+    update (``forcing:<source>``, no suffix) in ``waiting`` with no
+    success for longer than :data:`FORCING_GRACE` before ``now`` (the
+    wall clock by default, like the recorded times). A ``waiting``
+    backfill is normal (the archive lags) and not reported.
+    """
+    now = utc_now() if now is None else pd.Timestamp(now)
+    problems = []
+    for key, entry in sorted(ctx.status()["steps"].items()):
+        if not key.startswith("forcing:"):
+            continue
+        state = entry.get("state")
+        if state == "failed":
+            pass
+        elif state == "waiting" and key.count(":") == 1:
+            success = entry.get("last_success")
+            if success and pd.Timestamp(success) >= now - FORCING_GRACE:
+                continue
+        else:
+            continue
+        message = entry.get("message") or state
+        problems.append(f"{key}: {message}")
+    return problems

@@ -34,22 +34,30 @@ def test_render_glacier(example_config_path, monkeypatch):
     lines = text.splitlines()
     assert lines[0].startswith("# --- RGI60-11.00897 (Hintereisferner)")
     updates = [ln for ln in lines if "forcing update /etc/mblm/hef.yml icon_ogd" in ln]
+    # the example sets no schedule: the source's default, eight times a day
     assert [ln.split("  ")[0] for ln in updates] == [
-        "0 3 * * *",
-        "0 9 * * *",
-        "0 15 * * *",
-        "0 21 * * *",
+        f"30 {h} * * *" for h in range(2, 24, 3)
     ]
     backfill = [ln for ln in lines if "forcing backfill" in ln]
     assert len(backfill) == 1 and "every 7 day" in backfill[0]
     daily = [ln for ln in lines if "run daily /etc/mblm/hef.yml" in ln]
-    assert len(daily) == 1 and daily[0].startswith("30 3 * * *")
+    assert len(daily) == 1 and daily[0].startswith("0 3 * * *")
     assert all(
         "RGI60-11.00897 " in ln
         and ">> /data/mblm/RGI60-11.00897/logs/cron.log 2>&1" in ln
         for ln in updates + backfill + daily
     )
     assert all(ln.split("  ")[1].startswith("/opt/mblm/mblm_run.sh") for ln in updates)
+
+
+def test_render_glacier_names_a_source_without_schedule(minimal_config):
+    config = GlacierConfig.from_dict(minimal_config)
+    config.forcing["src"].schedule = []  # as if the plugin failed to load
+    text = render_glacier(
+        config, Path("/c/g.yml"), wrapper=Path("/w.sh"), data_dir=Path("/d")
+    )
+    assert "# src: no schedule" in text
+    assert "forcing update /c/g.yml src" not in text
 
 
 def test_daily_run_at_override(minimal_config):
